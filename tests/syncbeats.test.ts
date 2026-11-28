@@ -140,7 +140,7 @@ async function runTests() {
   };
 
   try {
-    await testCase('Health endpoint reports firebase-rtdb mode and X-Request-Id', async () => {
+    await testCase('Health endpoint reports firebase-rtdb mode and legacy /api/rooms returns refresh guidance', async () => {
       const resp = await fetch(`${srv.baseUrl}/api/health`);
       assert.equal(resp.status, 200);
       assert.ok(resp.headers.get('x-request-id'));
@@ -148,6 +148,15 @@ async function runTests() {
       assert.equal(data.ok, true);
       assert.equal(data.mode, 'firebase-rtdb');
       assert.equal(data.ephemeralMediaSupported, true);
+
+      const legacyResp = await fetch(`${srv.baseUrl}/api/rooms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ roomName: 'Legacy' }),
+      });
+      assert.equal(legacyResp.status, 410);
+      const legacyBody = (await legacyResp.json()) as Record<string, unknown>;
+      assert.equal(legacyBody.code, 'CLIENT_REFRESH_REQUIRED');
     });
 
     await testCase('Vercel api/index rewrite handler forwards __path cleanly and enforces serverless mode', async () => {

@@ -786,6 +786,15 @@ app.get('/api/media/:mediaId', (req: RequestWithId, res) => {
   res.end(media.buffer);
 });
 
+app.all(['/api/rooms', '/api/rooms/:roomId', '/api/rooms/:roomId/verify'], (req: RequestWithId, res) => {
+  res.status(410).json({
+    error:
+      'SyncBeats upgraded to Firebase Realtime Database. Hard-refresh this page (Cmd+Shift+R or Ctrl+Shift+R) to load the latest version.',
+    code: 'CLIENT_REFRESH_REQUIRED',
+    requestId: req.requestId,
+  });
+});
+
 app.use('/api', (req: RequestWithId, res) => {
   res.status(404).json({
     error: 'API endpoint not found.',

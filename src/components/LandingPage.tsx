@@ -1490,6 +1490,17 @@ export function LandingPage({
             </div>
 
             <form onSubmit={(e) => void handleCreateSubmit(e)} className="space-y-4">
+              {!isFirebaseConfigured && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-amber-500/40 bg-amber-950/35 px-3.5 py-2.5 text-xs text-amber-200 leading-relaxed"
+                >
+                  Firebase Realtime Database is not configured on this deployment. Add{' '}
+                  <span className="font-mono text-[11px]">{missingFirebaseEnvVars.join(', ')}</span>{' '}
+                  in Vercel Environment Variables and redeploy.
+                </div>
+              )}
+
               <div>
                 <label htmlFor="room-name" className="block text-xs font-medium text-[#F4F1EA] mb-1.5">
                   Session Name
