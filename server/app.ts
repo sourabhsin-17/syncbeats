@@ -14,7 +14,7 @@ import type {
   RoomVisibility,
   ServerWsMessage,
   Track,
-} from '../shared/types';
+} from '../shared/types.js';
 import {
   cleanupUnusedRoomMedia,
   deleteRoom,
@@ -26,7 +26,7 @@ import {
   saveRoom,
   uploadedMedia,
   type InternalRoomRecord,
-} from './store';
+} from './store.js';
 
 export const SCHEDULE_LEAD_MS = 260;
 export const DISCONNECT_GRACE_MS = 15_000;

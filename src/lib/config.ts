@@ -60,5 +60,10 @@ export async function readApiError(
         'Backend API endpoint not found (404). Verify VITE_API_BASE_URL points to your running SyncBeats Node server.',
     };
   }
+  if (resp.status >= 500) {
+    return {
+      message: `${fallback} (HTTP ${resp.status} server error — check backend deployment logs or VITE_API_BASE_URL).`,
+    };
+  }
   return { message: fallback };
 }

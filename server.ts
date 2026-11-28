@@ -3,7 +3,7 @@ import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
-import type { ClientWsMessage } from './shared/types';
+import type { ClientWsMessage } from './shared/types.js';
 import {
   WS_HEARTBEAT_MS,
   WS_MAX_CONNECTIONS_PER_IP,
@@ -24,8 +24,8 @@ import {
   socketMeta,
   verifyRoomCookie,
   wsIpConnections,
-} from './server/app';
-import { closeStore, getStoreKind, loadRoom, rooms, saveRoom } from './server/store';
+} from './server/app.js';
+import { closeStore, getStoreKind, loadRoom, rooms, saveRoom } from './server/store.js';
 
 const PORT = Number(process.env.PORT || 3000);
 const isRunningBundledBuild = import.meta.url.endsWith('.mjs');

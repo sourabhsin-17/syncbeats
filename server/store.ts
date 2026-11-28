@@ -1,5 +1,5 @@
 import Redis from 'ioredis';
-import type { RoomState, Track } from '../shared/types';
+import type { RoomState, Track } from '../shared/types.js';
 
 export interface UploadedMedia {
   id: string;
