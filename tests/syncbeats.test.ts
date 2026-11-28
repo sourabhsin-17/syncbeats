@@ -1,13 +1,21 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
-import { WebSocket } from 'ws';
+import vercelHandler from '../api/index.js';
+import {
+  findAvailableSlotIndex,
+  mapRtdbRoomToState,
+  omitUndefined,
+  pickNextHostUid,
+  sortQueueTracks,
+  type RawRtdbRoom,
+} from '../src/lib/roomStateMapper.js';
 
 interface TestServer {
   baseUrl: string;
-  wsUrl: string;
   stop: () => Promise<void>;
 }
 
@@ -43,11 +51,8 @@ async function startTestServer(): Promise<TestServer> {
       ...process.env,
       PORT: String(port),
       NODE_ENV: 'production',
-      SESSION_SECRET: 'syncbeats-automated-test-secret-0123456789abcdef',
-      ALLOWED_ORIGINS: 'https://syncbeats.example.vercel.app',
-      REDIS_URL: '',
-      KV_REST_API_URL: '',
-      KV_REST_API_TOKEN: '',
+      ROOM_PASSWORD_PEPPER: 'syncbeats-automated-test-pepper-0123456789abcdef',
+      ALLOWED_ORIGINS: 'https://syncbeats-five.vercel.app',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -58,8 +63,6 @@ async function startTestServer(): Promise<TestServer> {
   });
 
   const baseUrl = `http://127.0.0.1:${port}`;
-  const wsUrl = `ws://127.0.0.1:${port}/ws`;
-
   const deadline = Date.now() + 15_000;
   let ready = false;
   while (Date.now() < deadline) {
@@ -73,7 +76,7 @@ async function startTestServer(): Promise<TestServer> {
         break;
       }
     } catch {
-      // Wait for listen
+      // Wait for server listen
     }
     await new Promise((r) => setTimeout(r, 100));
   }
@@ -85,7 +88,6 @@ async function startTestServer(): Promise<TestServer> {
 
   return {
     baseUrl,
-    wsUrl,
     stop: async () => {
       if (child.exitCode !== null) return;
       await new Promise<void>((resolve) => {
@@ -101,89 +103,6 @@ async function startTestServer(): Promise<TestServer> {
       });
     },
   };
-}
-
-class WsTestClient {
-  ws: WebSocket;
-  private messages: Array<Record<string, unknown>> = [];
-  private waiters: Array<{
-    predicate: (m: Record<string, unknown>) => boolean;
-    resolve: (m: Record<string, unknown>) => void;
-    reject: (err: Error) => void;
-    timer: NodeJS.Timeout;
-  }> = [];
-
-  private constructor(ws: WebSocket) {
-    this.ws = ws;
-    ws.on('message', (data) => {
-      try {
-        const parsed = JSON.parse(data.toString()) as Record<string, unknown>;
-        for (let i = 0; i < this.waiters.length; i += 1) {
-          const w = this.waiters[i];
-          if (w.predicate(parsed)) {
-            this.waiters.splice(i, 1);
-            clearTimeout(w.timer);
-            w.resolve(parsed);
-            return;
-          }
-        }
-        this.messages.push(parsed);
-      } catch {
-        // ignore non-json
-      }
-    });
-  }
-
-  static connect(url: string, headers?: Record<string, string>): Promise<WsTestClient> {
-    return new Promise((resolve, reject) => {
-      const ws = new WebSocket(url, { headers });
-      const timer = setTimeout(() => {
-        ws.terminate();
-        reject(new Error('WebSocket connect timeout'));
-      }, 5000);
-      ws.once('open', () => {
-        clearTimeout(timer);
-        resolve(new WsTestClient(ws));
-      });
-      ws.once('error', (err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
-    });
-  }
-
-  send(payload: Record<string, unknown>) {
-    this.ws.send(JSON.stringify(payload));
-  }
-
-  waitFor(predicate: (m: Record<string, unknown>) => boolean, timeoutMs = 4000): Promise<Record<string, unknown>> {
-    const existingIdx = this.messages.findIndex(predicate);
-    if (existingIdx >= 0) {
-      const [found] = this.messages.splice(existingIdx, 1);
-      return Promise.resolve(found);
-    }
-    return new Promise((resolve, reject) => {
-      const waiter = {
-        predicate,
-        resolve,
-        reject,
-        timer: setTimeout(() => {
-          const idx = this.waiters.indexOf(waiter);
-          if (idx >= 0) this.waiters.splice(idx, 1);
-          reject(new Error('Timed out waiting for matching WebSocket message'));
-        }, timeoutMs),
-      };
-      this.waiters.push(waiter);
-    });
-  }
-
-  close(): Promise<void> {
-    if (this.ws.readyState === WebSocket.CLOSED) return Promise.resolve();
-    return new Promise((resolve) => {
-      this.ws.once('close', () => resolve());
-      this.ws.close();
-    });
-  }
 }
 
 function makeSilentWavBuffer(): Buffer {
@@ -209,7 +128,7 @@ async function runTests() {
   const srv = await startTestServer();
   let passed = 0;
 
-  const testCase = async (name: string, fn: () => Promise<void>) => {
+  const testCase = async (name: string, fn: () => Promise<void> | void) => {
     try {
       await fn();
       passed += 1;
@@ -221,284 +140,200 @@ async function runTests() {
   };
 
   try {
-    await testCase('Health endpoint reports websocketSupported=true and X-Request-Id', async () => {
+    await testCase('Health endpoint reports firebase-rtdb mode and X-Request-Id', async () => {
       const resp = await fetch(`${srv.baseUrl}/api/health`);
       assert.equal(resp.status, 200);
       assert.ok(resp.headers.get('x-request-id'));
       const data = (await resp.json()) as Record<string, unknown>;
       assert.equal(data.ok, true);
-      assert.equal(data.websocketSupported, true);
+      assert.equal(data.mode, 'firebase-rtdb');
+      assert.equal(data.ephemeralMediaSupported, true);
     });
 
-    await testCase('CORS allows configured origin and rejects unauthorized origins cleanly', async () => {
+    await testCase('Vercel api/index rewrite handler forwards __path cleanly and enforces serverless mode', async () => {
+      const prevVercel = process.env.VERCEL;
+      process.env.VERCEL = '1';
+      const vercelSrv = http.createServer((req, res) => {
+        vercelHandler(req, res);
+      });
+      await new Promise<void>((resolve) => vercelSrv.listen(0, '127.0.0.1', resolve));
+      const addr = vercelSrv.address() as net.AddressInfo;
+      const vBase = `http://127.0.0.1:${addr.port}`;
+
+      try {
+        const healthResp = await fetch(`${vBase}/api/index?__path=health`);
+        assert.equal(healthResp.status, 200);
+        const healthJson = (await healthResp.json()) as Record<string, unknown>;
+        assert.equal(healthJson.mode, 'firebase-rtdb');
+        assert.equal(healthJson.ephemeralMediaSupported, false);
+
+        const uploadResp = await fetch(`${vBase}/api/index?__path=rooms/TEST12/upload`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'audio/wav' },
+          body: new Uint8Array(makeSilentWavBuffer()),
+        });
+        assert.equal(uploadResp.status, 501);
+        const uploadJson = (await uploadResp.json()) as Record<string, unknown>;
+        assert.equal(uploadJson.code, 'SERVERLESS_MEDIA_UNSUPPORTED');
+      } finally {
+        if (prevVercel === undefined) delete process.env.VERCEL;
+        else process.env.VERCEL = prevVercel;
+        await new Promise<void>((resolve) => vercelSrv.close(() => resolve()));
+      }
+    });
+
+    await testCase('CORS allows configured Vercel origin and rejects unauthorized origins', async () => {
       const allowed = await fetch(`${srv.baseUrl}/api/health`, {
-        headers: { Origin: 'https://syncbeats.example.vercel.app' },
+        headers: { Origin: 'https://syncbeats-five.vercel.app' },
       });
       assert.equal(allowed.status, 200);
-      assert.equal(allowed.headers.get('access-control-allow-origin'), 'https://syncbeats.example.vercel.app');
+      assert.equal(
+        allowed.headers.get('access-control-allow-origin'),
+        'https://syncbeats-five.vercel.app',
+      );
       assert.equal(allowed.headers.get('access-control-allow-credentials'), 'true');
 
-      const rejected = await fetch(`${srv.baseUrl}/api/rooms`, {
+      const rejected = await fetch(`${srv.baseUrl}/api/rooms/derive-key`, {
         method: 'POST',
         headers: {
           Origin: 'https://evil.invalid',
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ roomName: 'Blocked' }),
+        body: JSON.stringify({ password: 'secret' }),
       });
       assert.equal(rejected.status, 403);
       const body = (await rejected.json()) as Record<string, unknown>;
       assert.equal(body.code, 'CORS_FORBIDDEN');
-      assert.ok(body.requestId);
     });
 
-    await testCase('Input validation returns structured JSON errors with requestId', async () => {
-      const invalidJson = await fetch(`${srv.baseUrl}/api/rooms`, {
+    await testCase('Room password scrypt key derivation validates inputs, matches deterministically, and rejects mismatches', async () => {
+      const badJson = await fetch(`${srv.baseUrl}/api/rooms/derive-key`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: '{not-valid-json',
+        body: '{bad',
       });
-      assert.equal(invalidJson.status, 400);
-      const invalidJsonBody = (await invalidJson.json()) as Record<string, unknown>;
-      assert.equal(invalidJsonBody.code, 'INVALID_JSON');
-      assert.ok(invalidJsonBody.requestId);
+      assert.equal(badJson.status, 400);
+      assert.equal(((await badJson.json()) as Record<string, unknown>).code, 'INVALID_JSON');
 
-      const badBody = await fetch(`${srv.baseUrl}/api/rooms`, {
+      const emptyPw = await fetch(`${srv.baseUrl}/api/rooms/derive-key`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ visibility: 'secret_invalid', maxCapacity: 999 }),
+        body: JSON.stringify({ password: '   ' }),
       });
-      assert.equal(badBody.status, 400);
-      const badJson = (await badBody.json()) as Record<string, unknown>;
-      assert.equal(badJson.code, 'INVALID_VISIBILITY');
-      assert.ok(badJson.requestId);
+      assert.equal(emptyPw.status, 400);
+      assert.equal(((await emptyPw.json()) as Record<string, unknown>).code, 'INVALID_PASSWORD');
+
+      const badSalt = await fetch(`${srv.baseUrl}/api/rooms/derive-key`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: 'drop808', salt: 'not-hex!' }),
+      });
+      assert.equal(badSalt.status, 400);
+      assert.equal(((await badSalt.json()) as Record<string, unknown>).code, 'INVALID_SALT');
+
+      const first = await fetch(`${srv.baseUrl}/api/rooms/derive-key`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: 'dons-den-secret' }),
+      });
+      assert.equal(first.status, 200);
+      const d1 = (await first.json()) as { salt: string; key: string };
+      assert.match(d1.salt, /^[a-f0-9]{32}$/);
+      assert.match(d1.key, /^[a-f0-9]{64}$/);
+
+      const second = await fetch(`${srv.baseUrl}/api/rooms/derive-key`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: 'dons-den-secret', salt: d1.salt }),
+      });
+      assert.equal(second.status, 200);
+      const d2 = (await second.json()) as { salt: string; key: string };
+      assert.equal(d2.key, d1.key);
+
+      const wrong = await fetch(`${srv.baseUrl}/api/rooms/derive-key`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: 'wrong-password', salt: d1.salt }),
+      });
+      assert.equal(wrong.status, 200);
+      const d3 = (await wrong.json()) as { salt: string; key: string };
+      assert.notEqual(d3.key, d1.key);
     });
 
-    let publicRoomId = '';
-    let privateRoomId = '';
-    let privateAuthToken = '';
+    await testCase('Track resolver parses YouTube, Spotify, Direct MP3 and blocks unsafe internal URLs', async () => {
+      for (const unsafe of [
+        'http://127.0.0.1:3000/beat.mp3',
+        'http://169.254.169.254/latest/meta-data/',
+        'javascript:alert(1)',
+      ]) {
+        const res = await fetch(`${srv.baseUrl}/api/tracks/resolve`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: unsafe }),
+        });
+        assert.equal(res.status, 400);
+      }
 
-    await testCase('Create public and private password-protected rooms without leaking secrets', async () => {
-      const pubResp = await fetch(`${srv.baseUrl}/api/rooms`, {
+      const ytRes = await fetch(`${srv.baseUrl}/api/tracks/resolve`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          roomName: 'Cipher Studio Public',
-          visibility: 'public',
-          password: '',
-          maxCapacity: 8,
-          controlMode: 'collaborative',
+          url: 'https://youtu.be/dQw4w9WgXcQ',
+          addedBy: 'Host Mac',
+          addedByDeviceId: 'uid-host',
         }),
       });
-      assert.equal(pubResp.status, 201);
-      const pubData = (await pubResp.json()) as Record<string, unknown>;
-      assert.equal(typeof pubData.roomId, 'string');
-      assert.equal(pubData.hasPassword, false);
-      assert.equal('passwordHash' in pubData, false);
-      assert.equal('passwordSalt' in pubData, false);
-      publicRoomId = String(pubData.roomId);
+      assert.equal(ytRes.status, 200);
+      const { track: yt } = (await ytRes.json()) as { track: Record<string, unknown> };
+      assert.equal(yt.provider, 'youtube');
+      assert.equal(yt.youtubeId, 'dQw4w9WgXcQ');
+      assert.ok(Array.isArray(yt.slideUrls) && yt.slideUrls.length >= 4);
 
-      const privResp = await fetch(`${srv.baseUrl}/api/rooms`, {
+      const spRes = await fetch(`${srv.baseUrl}/api/tracks/resolve`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          roomName: 'VIP Locked Vault',
-          visibility: 'private',
-          password: 'drop808password',
-          maxCapacity: 2,
-          controlMode: 'collaborative',
+          url: 'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT?si=tracking123',
         }),
       });
-      assert.equal(privResp.status, 201);
-      const privData = (await privResp.json()) as Record<string, unknown>;
-      assert.equal(privData.hasPassword, true);
-      assert.equal(privData.visibility, 'private');
-      assert.equal(typeof privData.authToken, 'string');
-      assert.equal('password' in privData, false);
-      privateRoomId = String(privData.roomId);
-      privateAuthToken = String(privData.authToken);
+      assert.equal(spRes.status, 200);
+      const { track: sp } = (await spRes.json()) as { track: Record<string, unknown> };
+      assert.equal(sp.provider, 'spotify');
+      assert.equal(String(sp.externalUrl).includes('si='), false);
 
-      const listResp = await fetch(`${srv.baseUrl}/api/rooms`);
-      assert.equal(listResp.status, 200);
-      const listData = (await listResp.json()) as { rooms: Array<{ roomId: string }> };
-      assert.ok(listData.rooms.some((r) => r.roomId === publicRoomId));
-      assert.ok(!listData.rooms.some((r) => r.roomId === privateRoomId));
-    });
-
-    await testCase('Private room password verification blocks wrong passwords and issues authToken on match', async () => {
-      const lookup = await fetch(`${srv.baseUrl}/api/rooms/${privateRoomId}`);
-      assert.equal(lookup.status, 200);
-      const lookupJson = (await lookup.json()) as Record<string, unknown>;
-      assert.equal(lookupJson.hasPassword, true);
-      assert.equal(lookupJson.authorized, false);
-
-      const badPw = await fetch(`${srv.baseUrl}/api/rooms/${privateRoomId}/verify`, {
+      const mp3Res = await fetch(`${srv.baseUrl}/api/tracks/resolve`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: 'wrong' }),
+        body: JSON.stringify({
+          url: 'https://cdn.example.com/audio/rooftop-cypher.mp3',
+          title: 'Rooftop Cypher',
+          artist: 'Crate 808',
+        }),
       });
-      assert.equal(badPw.status, 401);
-
-      const goodPw = await fetch(`${srv.baseUrl}/api/rooms/${privateRoomId}/verify`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: 'drop808password' }),
-      });
-      assert.equal(goodPw.status, 200);
-      const goodJson = (await goodPw.json()) as Record<string, unknown>;
-      assert.equal(goodJson.authorized, true);
-      assert.equal(typeof goodJson.authToken, 'string');
-      assert.ok((goodPw.headers.get('set-cookie') || '').includes(`sb_auth_${privateRoomId}=`));
-      privateAuthToken = String(goodJson.authToken);
+      assert.equal(mp3Res.status, 200);
+      const { track: mp3 } = (await mp3Res.json()) as { track: Record<string, unknown> };
+      assert.equal(mp3.provider, 'direct_url');
+      assert.equal(mp3.title, 'Rooftop Cypher');
     });
 
-    await testCase('WebSocket blocks unauthenticated access and enforces capacity limits', async () => {
-      const unauthSocket = await WsTestClient.connect(srv.wsUrl);
-      unauthSocket.send({
-        type: 'room:join',
-        roomId: privateRoomId,
-        deviceId: 'dev-unauth',
-        deviceName: 'Blocked',
-        platform: 'Test',
-      });
-      const pwErr = await unauthSocket.waitFor((m) => m.type === 'room:error');
-      assert.equal(pwErr.code, 'PASSWORD_REQUIRED');
-      await unauthSocket.close();
-
-      // Join 2 allowed devices using signed authToken
-      const s1 = await WsTestClient.connect(srv.wsUrl);
-      s1.send({
-        type: 'room:join',
-        roomId: privateRoomId,
-        deviceId: 'priv-dev-1',
-        deviceName: 'Speaker 1',
-        platform: 'Test',
-        authToken: privateAuthToken,
-      });
-      await s1.waitFor((m) => m.type === 'room:state');
-
-      const s2 = await WsTestClient.connect(srv.wsUrl);
-      s2.send({
-        type: 'room:join',
-        roomId: privateRoomId,
-        deviceId: 'priv-dev-2',
-        deviceName: 'Speaker 2',
-        platform: 'Test',
-        authToken: privateAuthToken,
-      });
-      await s2.waitFor((m) => m.type === 'room:state');
-
-      // 3rd device exceeds maxCapacity=2
-      const s3 = await WsTestClient.connect(srv.wsUrl);
-      s3.send({
-        type: 'room:join',
-        roomId: privateRoomId,
-        deviceId: 'priv-dev-3',
-        deviceName: 'Speaker 3',
-        platform: 'Test',
-        authToken: privateAuthToken,
-      });
-      const fullErr = await s3.waitFor((m) => m.type === 'room:error');
-      assert.equal(fullErr.code, 'ROOM_FULL');
-
-      await s1.close();
-      await s2.close();
-      await s3.close();
-    });
-
-    await testCase('Multi-client WebSocket playback sync, voting, chat, host_only enforcement, uploads, and reconnection', async () => {
-      const host = await WsTestClient.connect(srv.wsUrl);
-      host.send({ type: 'sync:ping', clientTime: 12345 });
-      const pong = await host.waitFor((m) => m.type === 'sync:pong');
-      assert.equal(pong.clientTime, 12345);
-      assert.equal(typeof pong.serverTime, 'number');
-
-      host.send({
-        type: 'room:join',
-        roomId: publicRoomId,
-        deviceId: 'host-dev',
-        deviceName: 'MacBook Aux',
-        platform: 'macOS',
-      });
-      const hostInitial = await host.waitFor((m) => m.type === 'room:state');
-      const hostUploadToken = String(hostInitial.yourUploadToken || '');
-      assert.ok(hostUploadToken.length > 10);
-
-      const guest = await WsTestClient.connect(srv.wsUrl);
-      guest.send({
-        type: 'room:join',
-        roomId: publicRoomId,
-        deviceId: 'guest-dev',
-        deviceName: 'iPhone Pocket',
-        platform: 'iOS Safari',
-      });
-      const guestJoined = await guest.waitFor(
-        (m) => m.type === 'room:state' && (m.state as { devices: unknown[] }).devices.length === 2,
-      );
-      const joinedState = guestJoined.state as { hostDeviceId: string; devices: Array<{ id: string }> };
-      assert.equal(joinedState.hostDeviceId, 'host-dev');
-
-      // Host starts playback -> Guest receives isPlaying=true with anchorServerTime + anchorPositionSec
-      host.send({ type: 'playback:play', positionSec: 5 });
-      const guestPlayState = await guest.waitFor(
-        (m) => m.type === 'room:state' && (m.state as { isPlaying: boolean }).isPlaying === true,
-      );
-      const pState = guestPlayState.state as { anchorPositionSec: number; anchorServerTime: number };
-      assert.equal(pState.anchorPositionSec, 5);
-      assert.ok(pState.anchorServerTime > Date.now() - 2000);
-
-      // Host seeks -> Guest receives updated anchor
-      host.send({ type: 'playback:seek', positionSec: 18 });
-      await guest.waitFor(
-        (m) =>
-          m.type === 'room:state' &&
-          Math.abs((m.state as { anchorPositionSec: number }).anchorPositionSec - 18) < 0.01,
-      );
-
-      // Switch to host_only mode -> Guest cannot pause
-      host.send({ type: 'room:settings', controlMode: 'host_only' });
-      await guest.waitFor(
-        (m) => m.type === 'room:state' && (m.state as { controlMode: string }).controlMode === 'host_only',
-      );
-      guest.send({ type: 'playback:pause', positionSec: 18 });
-      const denied = await guest.waitFor((m) => m.type === 'room:error');
-      assert.ok(String(denied.message).includes('Only the host'));
-
-      // Chat synchronization
-      guest.send({ type: 'chat:send', text: 'Locked in from second device!' });
-      await host.waitFor(
-        (m) =>
-          m.type === 'room:state' &&
-          (m.state as { chat: Array<{ text: string }> }).chat.some(
-            (c) => c.text === 'Locked in from second device!',
-          ),
-      );
-
-      // Upload WAV track as host & verify HTTP 206 byte range streaming + cleanup on remove
-      const badUpload = await fetch(`${srv.baseUrl}/api/rooms/${publicRoomId}/upload`, {
+    await testCase('Local dev audio upload validates magic bytes and streams HTTP 206 byte ranges', async () => {
+      const badUpload = await fetch(`${srv.baseUrl}/api/rooms/TEST01/upload`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'audio/wav',
-          'x-device-id': 'host-dev',
-          'x-device-token': hostUploadToken,
-        },
-        body: new Uint8Array(Buffer.from('NOT_A_VALID_AUDIO_FILE')),
+        headers: { 'Content-Type': 'audio/wav' },
+        body: new Uint8Array(Buffer.from('NOT_AUDIO_BYTES')),
       });
       assert.equal(badUpload.status, 400);
       assert.equal(((await badUpload.json()) as Record<string, unknown>).code, 'INVALID_AUDIO');
 
-      const wav = makeSilentWavBuffer();
-      const goodUpload = await fetch(`${srv.baseUrl}/api/rooms/${publicRoomId}/upload`, {
+      const goodUpload = await fetch(`${srv.baseUrl}/api/rooms/TEST01/upload`, {
         method: 'POST',
         headers: {
           'Content-Type': 'audio/wav',
-          'x-device-id': 'host-dev',
-          'x-device-token': hostUploadToken,
+          'x-device-id': 'uid-host',
           'x-track-title': encodeURIComponent('Test 808 Stem'),
-          'x-track-artist': encodeURIComponent('Unit Tester'),
-          'x-track-duration': '12',
+          'x-track-duration': '18',
         },
-        body: new Uint8Array(wav),
+        body: new Uint8Array(makeSilentWavBuffer()),
       });
       assert.equal(goodUpload.status, 201);
       const { track } = (await goodUpload.json()) as { track: { id: string; mediaUrl: string } };
@@ -508,59 +343,213 @@ async function runTests() {
         headers: { Range: 'bytes=0-15' },
       });
       assert.equal(rangeResp.status, 206);
-      const chunk = Buffer.from(await rangeResp.arrayBuffer());
-      assert.equal(chunk.subarray(0, 4).toString('ascii'), 'RIFF');
+      const bytes = Buffer.from(await rangeResp.arrayBuffer());
+      assert.equal(bytes.subarray(0, 4).toString('ascii'), 'RIFF');
+    });
 
-      // Guest observes uploaded track, host removes it, media cleans up
-      await guest.waitFor(
-        (m) =>
-          m.type === 'room:state' &&
-          (m.state as { queue: Array<{ id: string }> }).queue.some((q) => q.id === track.id),
+    await testCase('Firebase database.rules.json enforces auth, private secrets, capacity, and owner protections', () => {
+      const rulesRaw = fs.readFileSync(path.resolve(process.cwd(), 'database.rules.json'), 'utf8');
+      const rulesDoc = JSON.parse(rulesRaw) as {
+        rules: {
+          '.read': boolean;
+          '.write': boolean;
+          roomMeta: { $roomId: Record<string, string> };
+          roomSecrets: { $roomId: { '.read': boolean; '.write': string } };
+          roomDirectory: { '.read': string; $roomId: Record<string, string> };
+          rooms: {
+            $roomId: {
+              '.read': string;
+              '.write': string;
+              members: { $uid: Record<string, string> };
+              kicked: { $uid: Record<string, string> };
+              meta: { ownerUid: Record<string, string>; hostUid: Record<string, string>; controlMode: Record<string, string> };
+              slots: { $slotKey: Record<string, string> };
+              devices: { $uid: Record<string, string> };
+              playback: Record<string, string>;
+              chat: { $msgId: Record<string, string> };
+            };
+          };
+        };
+      };
+
+      assert.equal(rulesDoc.rules['.read'], false);
+      assert.equal(rulesDoc.rules['.write'], false);
+      assert.equal(rulesDoc.rules.roomSecrets.$roomId['.read'], false);
+      assert.ok(rulesDoc.rules.roomMeta.$roomId['.read'].includes('auth != null'));
+      assert.ok(rulesDoc.rules.rooms.$roomId['.read'].includes('hasPassword'));
+      assert.ok(rulesDoc.rules.rooms.$roomId['.read'].includes('members'));
+      assert.ok(rulesDoc.rules.rooms.$roomId['.write'].includes("ownerUid').val() === auth.uid"));
+      assert.equal(rulesDoc.rules.rooms.$roomId.meta.ownerUid['.write'], 'false');
+      assert.ok(rulesDoc.rules.rooms.$roomId.members.$uid['.write'].includes('roomSecrets'));
+      assert.ok(rulesDoc.rules.rooms.$roomId.members.$uid['.write'].includes('kicked'));
+      assert.ok(rulesDoc.rules.rooms.$roomId.slots.$slotKey['.validate'].includes('maxCapacity'));
+      assert.ok(rulesDoc.rules.rooms.$roomId.playback['.write'].includes('hostUid'));
+      assert.ok(rulesDoc.rules.rooms.$roomId.chat.$msgId['.validate'].includes('auth.uid'));
+    });
+
+    await testCase('RTDB room state mapper, queue voting, slot allocation, and host failover work across clients', () => {
+      const rawRoom: RawRtdbRoom = {
+        meta: {
+          roomId: 'DON808',
+          roomName: 'Dons Den',
+          visibility: 'private',
+          hasPassword: true,
+          maxCapacity: 2,
+          controlMode: 'collaborative',
+          ownerUid: 'uid-host',
+          hostUid: 'uid-host',
+          updatedAt: 1000,
+        },
+        playback: {
+          currentTrackId: 'builtin-afterhours',
+          isPlaying: true,
+          anchorPositionSec: 12.5,
+          anchorServerTime: 5000,
+          version: 2,
+          updatedBy: 'uid-host',
+        },
+        slots: {
+          '0': { uid: 'uid-host', slot: 0 },
+          '1': { uid: 'uid-guest', slot: 1 },
+        },
+        devices: {
+          'uid-host': {
+            id: 'uid-host',
+            slot: 0,
+            name: 'MacBook Host',
+            platform: 'macOS',
+            online: true,
+            joinedAt: 100,
+            lastSeenAt: 1000,
+            audioReady: true,
+          },
+          'uid-guest': {
+            id: 'uid-guest',
+            slot: 1,
+            name: 'iPhone Speaker',
+            platform: 'iOS Safari',
+            online: true,
+            joinedAt: 200,
+            lastSeenAt: 1000,
+            audioReady: true,
+          },
+        },
+        queue: {
+          'builtin-afterhours': {
+            id: 'builtin-afterhours',
+            title: '808 Afterhours',
+            artist: 'Metro District',
+            durationSec: 40,
+            bpm: 140,
+            sourceType: 'builtin',
+            provider: 'builtin',
+            addedBy: 'Beat Crate',
+            addedByDeviceId: 'system',
+            addedAt: 100,
+          },
+          'builtin-boombap': {
+            id: 'builtin-boombap',
+            title: '94 Boom Bap',
+            artist: 'Crate Diggers',
+            durationSec: 40,
+            bpm: 92,
+            sourceType: 'builtin',
+            provider: 'builtin',
+            addedBy: 'Beat Crate',
+            addedByDeviceId: 'system',
+            addedAt: 101,
+          },
+          'builtin-drill': {
+            id: 'builtin-drill',
+            title: 'Southside Stunt',
+            artist: 'Block 808',
+            durationSec: 40,
+            bpm: 144,
+            sourceType: 'builtin',
+            provider: 'builtin',
+            addedBy: 'Beat Crate',
+            addedByDeviceId: 'system',
+            addedAt: 102,
+            votes: { 'uid-host': true, 'uid-guest': true },
+          },
+        },
+        chat: {
+          'm-2': {
+            id: 'm-2',
+            deviceId: 'uid-guest',
+            senderName: 'iPhone Speaker',
+            text: 'Synced cleanly!',
+            timestamp: 2000,
+          },
+          'm-1': {
+            id: 'm-1',
+            deviceId: 'uid-host',
+            senderName: 'MacBook Host',
+            text: 'Dropping beat now',
+            timestamp: 1500,
+          },
+        },
+      };
+
+      const mapped = mapRtdbRoomToState('DON808', rawRoom);
+      assert.ok(mapped);
+      assert.equal(mapped.roomName, 'Dons Den');
+      assert.equal(mapped.isPlaying, true);
+      assert.equal(mapped.anchorPositionSec, 12.5);
+      // Active track stays at index 0; upvoted track rises to index 1
+      assert.equal(mapped.queue[0].id, 'builtin-afterhours');
+      assert.equal(mapped.queue[1].id, 'builtin-drill');
+      assert.equal(mapped.queue[1].votes.length, 2);
+      assert.equal(mapped.chat[0].id, 'm-1');
+      assert.equal(mapped.chat[1].id, 'm-2');
+
+      // Capacity full check when both slots online
+      const fullCheck = findAvailableSlotIndex(rawRoom.slots, rawRoom.devices, 'uid-third', 2);
+      assert.deepEqual(fullCheck, {});
+
+      // Host disconnects -> failover chooses online earliest guest
+      assert.equal(pickNextHostUid(mapped.devices, 'uid-host'), null);
+      const offlineHostDevices = mapped.devices.map((d) =>
+        d.id === 'uid-host' ? { ...d, online: false } : d,
       );
-      host.send({ type: 'queue:remove', trackId: track.id });
-      await guest.waitFor(
-        (m) =>
-          m.type === 'room:state' &&
-          !(m.state as { queue: Array<{ id: string }> }).queue.some((q) => q.id === track.id),
+      assert.equal(pickNextHostUid(offlineHostDevices, 'uid-host'), 'uid-guest');
+
+      // Existing slot reuse & offline eviction
+      assert.deepEqual(
+        findAvailableSlotIndex(rawRoom.slots, rawRoom.devices, 'uid-guest', 2),
+        { reuseSlot: 1 },
       );
-      const removedMedia = await fetch(`${srv.baseUrl}${track.mediaUrl}`);
-      assert.equal(removedMedia.status, 404);
-
-      // Host explicit leave transfers host to guest
-      host.send({ type: 'room:leave' });
-      const transferred = await guest.waitFor(
-        (m) => m.type === 'room:state' && (m.state as { hostDeviceId: string }).hostDeviceId === 'guest-dev',
+      const afterDisconnectDevices = {
+        ...rawRoom.devices,
+        'uid-guest': { ...rawRoom.devices!['uid-guest'], online: false },
+      };
+      assert.deepEqual(
+        findAvailableSlotIndex(rawRoom.slots, afterDisconnectDevices, 'uid-third', 2),
+        { evictOfflineSlot: 1 },
       );
-      assert.equal((transferred.state as { hostDeviceId: string }).hostDeviceId, 'guest-dev');
 
-      // Reconnection restores state
-      await guest.close();
-      const guestReconnected = await WsTestClient.connect(srv.wsUrl);
-      guestReconnected.send({
-        type: 'room:join',
-        roomId: publicRoomId,
-        deviceId: 'guest-dev',
-        deviceName: 'iPhone Pocket',
-        platform: 'iOS Safari',
-      });
-      const restored = await guestReconnected.waitFor((m) => m.type === 'room:state');
-      assert.equal((restored.state as { roomId: string }).roomId, publicRoomId);
+      // Undefined property stripping for RTDB writes
+      const clean = omitUndefined({ a: 'ok', b: undefined, c: 123 });
+      assert.equal('b' in clean, false);
+      assert.equal(clean.a, 'ok');
 
-      await host.close();
-      await guestReconnected.close();
+      // Verify sortQueueTracks falls back cleanly if currentTrackId missing
+      const fallbackSort = sortQueueTracks(rawRoom.queue, 'deleted-track');
+      assert.equal(fallbackSort.currentTrackIndex, 0);
+      assert.equal(fallbackSort.queue.length, 3);
     });
 
     await testCase('SPA fallback serves built index.html on nested /room/:code refresh when dist exists', async () => {
       if (!fs.existsSync(path.resolve(process.cwd(), 'dist/index.html'))) {
         return;
       }
-      const nested = await fetch(`${srv.baseUrl}/room/${publicRoomId}`);
+      const nested = await fetch(`${srv.baseUrl}/room/DON808`);
       assert.equal(nested.status, 200);
       const html = await nested.text();
       assert.ok(html.includes('<div id="root"></div>'));
     });
 
-    console.log(`\nAll ${passed} SyncBeats integration tests passed.`);
+    console.log(`\nAll ${passed} SyncBeats tests passed.`);
   } finally {
     await srv.stop();
   }

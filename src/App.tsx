@@ -1,12 +1,11 @@
 import { useEffect, useState } from 'react';
 import { LandingPage, type CreateRoomOptions, type CreateRoomResult } from './components/LandingPage';
 import { RoomWorkspace } from './components/RoomWorkspace';
-import { getRoomAuthStorageKey } from './hooks/useSyncRoom';
-import { fetchApi, readApiError } from './lib/config';
+import { createListeningRoom, normalizeRoomCode } from './lib/roomService';
 
 function sanitizeRoomCode(raw: string | null | undefined): string | null {
   if (!raw) return null;
-  const cleaned = raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
+  const cleaned = normalizeRoomCode(raw);
   return cleaned.length >= 4 ? cleaned : null;
 }
 
@@ -50,31 +49,16 @@ export default function App() {
     setIsCreating(true);
     setJoinError(null);
     try {
-      const resp = await fetchApi('/api/rooms', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(options),
-      });
-      if (!resp.ok) {
-        const errInfo = await readApiError(resp, 'Could not create listening room.');
-        return { ok: false, error: errInfo.message };
-      }
-      const data = (await resp.json()) as { roomId: string; authToken?: string };
-      if (!data?.roomId) {
-        return { ok: false, error: 'Server returned an invalid room response.' };
-      }
-      if (typeof data.authToken === 'string' && data.authToken) {
-        sessionStorage.setItem(getRoomAuthStorageKey(data.roomId), data.authToken);
-      }
-      navigateToRoom(data.roomId);
+      const { roomId } = await createListeningRoom(options);
+      navigateToRoom(roomId);
       return { ok: true };
     } catch (err) {
       return {
         ok: false,
         error:
           err instanceof Error && err.message
-            ? `Unable to reach room server (${err.message}).`
-            : 'Unable to reach room server. Check your network connection and backend URL.',
+            ? err.message
+            : 'Could not create listening room.',
       };
     } finally {
       setIsCreating(false);

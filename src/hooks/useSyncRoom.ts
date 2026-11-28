@@ -1,433 +1,972 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type {
-  BuiltinBeatKey,
-  ClientWsMessage,
-  ControlMode,
-  RoomState,
-  ServerWsMessage,
-} from '../../shared/types';
-import { fetchApi, readApiError, wsUrl } from '../lib/config';
+import {
+  get,
+  onDisconnect,
+  onValue,
+  ref,
+  runTransaction,
+  serverTimestamp,
+  set,
+  update,
+  type Unsubscribe,
+} from 'firebase/database';
+import type { BuiltinBeatKey, ControlMode, RoomState, Track } from '../../shared/types';
+import { fetchApi, readApiError } from '../lib/config';
+import {
+  ensureSignedIn,
+  formatFirebaseError,
+  getFirebaseDb,
+  isFirebaseConfigured,
+} from '../lib/firebase';
+import {
+  BUILTIN_CATALOG,
+  detectPlatformLabel,
+  getDefaultDeviceName,
+  normalizeRoomCode,
+  type RoomHeaderMeta,
+  unlockPrivateRoom,
+} from '../lib/roomService';
+import {
+  findAvailableSlotIndex,
+  mapRtdbRoomToState,
+  omitUndefined,
+  pickNextHostUid,
+  type RawRtdbRoom,
+} from '../lib/roomStateMapper';
 
-interface ClockSample {
-  rtt: number;
-  offset: number;
-}
+export type ConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'unavailable';
 
-function detectPlatformLabel(): string {
-  const ua = navigator.userAgent;
-  if (/iPhone|iPad|iPod/i.test(ua)) return 'iOS Safari';
-  if (/Android/i.test(ua)) return 'Android';
-  if (/Mac OS X|Macintosh/i.test(ua)) return 'macOS';
-  if (/Windows/i.test(ua)) return 'Windows';
-  if (/Linux/i.test(ua)) return 'Linux';
-  return 'Web Browser';
-}
+export function useSyncRoom(rawRoomId: string) {
+  const roomId = normalizeRoomCode(rawRoomId);
 
-function getDefaultDeviceName(): string {
-  const stored = sessionStorage.getItem('syncbeats_device_name');
-  if (stored) return stored;
-  const platform = detectPlatformLabel();
-  const suffix = Math.floor(10 + Math.random() * 89);
-  const name = `${platform} Speaker ${suffix}`;
-  sessionStorage.setItem('syncbeats_device_name', name);
-  return name;
-}
-
-function getSessionDeviceId(): string {
-  const existing = sessionStorage.getItem('syncbeats_device_id');
-  if (existing) return existing;
-  const id =
-    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-      ? crypto.randomUUID()
-      : `dev-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
-  sessionStorage.setItem('syncbeats_device_id', id);
-  return id;
-}
-
-export function getRoomAuthStorageKey(roomId: string): string {
-  return `syncbeats_room_auth_${roomId}`;
-}
-
-export function useSyncRoom(roomId: string) {
   const [roomState, setRoomState] = useState<RoomState | null>(null);
   const [connected, setConnected] = useState(false);
+  const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('connecting');
   const [error, setError] = useState<string | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [passwordRequired, setPasswordRequired] = useState(false);
   const [kickedReason, setKickedReason] = useState<string | null>(null);
   const [clockOffsetMs, setClockOffsetMs] = useState(0);
-  const [rttMs, setRttMs] = useState(14);
-  const [deviceId] = useState<string>(() => getSessionDeviceId());
+  const [rttMs, setRttMs] = useState(18);
+  const [deviceId, setDeviceId] = useState('');
   const [localDeviceName, setLocalDeviceName] = useState<string>(() => getDefaultDeviceName());
-  const [uploadToken, setUploadToken] = useState<string>('');
 
-  const wsRef = useRef<WebSocket | null>(null);
-  const samplesRef = useRef<ClockSample[]>([]);
-  const reconnectTimerRef = useRef<number | null>(null);
-  const pingIntervalRef = useRef<number | null>(null);
-  const unmountedRef = useRef(false);
-  const stopReconnectRef = useRef(false);
-  const pendingPasswordRef = useRef<string | undefined>(undefined);
+  const roomStateRef = useRef<RoomState | null>(null);
+  const rawRoomRef = useRef<RawRtdbRoom | null>(null);
+  const deviceIdRef = useRef('');
+  const mySlotRef = useRef<number | null>(null);
+  const myJoinedAtRef = useRef<number>(Date.now());
   const localDeviceNameRef = useRef(localDeviceName);
-  const uploadTokenRef = useRef('');
-  const wsEverOpenedRef = useRef(false);
-  const wsFailureCountRef = useRef(0);
+  const clockOffsetRef = useRef(0);
+  const rttRef = useRef(18);
+  const hasConnectedOnceRef = useRef(false);
+  const unmountedRef = useRef(false);
+  const kickedRef = useRef(false);
+  const leavingExplicitlyRef = useRef(false);
+  const joinGenerationRef = useRef(0);
+  const roomUnsubRef = useRef<Unsubscribe | null>(null);
+  const kickedUnsubRef = useRef<Unsubscribe | null>(null);
+  const connectedUnsubRef = useRef<Unsubscribe | null>(null);
+  const offsetUnsubRef = useRef<Unsubscribe | null>(null);
 
   useEffect(() => {
     localDeviceNameRef.current = localDeviceName;
   }, [localDeviceName]);
 
-  const recordClockSample = useCallback((clientTime: number, serverTime: number) => {
-    const now = Date.now();
-    const rtt = Math.max(0, now - clientTime);
-    const offset = serverTime - (clientTime + rtt / 2);
+  useEffect(() => {
+    roomStateRef.current = roomState;
+  }, [roomState]);
 
-    const next = [...samplesRef.current, { rtt, offset }].slice(-8);
-    samplesRef.current = next;
+  const registerDisconnectHandlers = useCallback(
+    (targetRoomId: string, uid: string, slot: number) => {
+      if (!isFirebaseConfigured) return;
+      const db = getFirebaseDb();
+      const slotRef = ref(db, `rooms/${targetRoomId}/slots/${slot}`);
+      const deviceRef = ref(db, `rooms/${targetRoomId}/devices/${uid}`);
+      void onDisconnect(slotRef).remove();
+      void onDisconnect(deviceRef).update({
+        online: false,
+        lastSeenAt: serverTimestamp(),
+      });
+    },
+    [],
+  );
 
-    const sortedByRtt = [...next].sort((a, b) => a.rtt - b.rtt);
-    const bestSlice = sortedByRtt.slice(0, Math.min(3, sortedByRtt.length));
-    const avgOffset = bestSlice.reduce((acc, s) => acc + s.offset, 0) / bestSlice.length;
-    const bestRtt = sortedByRtt[0]?.rtt ?? rtt;
-
-    setClockOffsetMs(Math.round(avgOffset));
-    setRttMs(Math.round(bestRtt));
-  }, []);
-
-  const clearAllTimers = useCallback(() => {
-    if (reconnectTimerRef.current !== null) {
-      clearTimeout(reconnectTimerRef.current);
-      reconnectTimerRef.current = null;
-    }
-    if (pingIntervalRef.current !== null) {
-      clearInterval(pingIntervalRef.current);
-      pingIntervalRef.current = null;
-    }
-  }, []);
-
-  const sendMessage = useCallback((msg: ClientWsMessage) => {
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(msg));
-    }
-  }, []);
-
-  const connect = useCallback(() => {
-    if (unmountedRef.current || stopReconnectRef.current || !roomId) return;
-
-    const prevWs = wsRef.current;
-    if (prevWs && (prevWs.readyState === WebSocket.OPEN || prevWs.readyState === WebSocket.CONNECTING)) {
-      prevWs.close();
-    }
-
-    const socketEndpoint = wsUrl();
-    const ws = new WebSocket(socketEndpoint);
-    wsRef.current = ws;
-
-    ws.onopen = () => {
-      if (unmountedRef.current) {
-        ws.close();
-        return;
-      }
-      wsEverOpenedRef.current = true;
-      wsFailureCountRef.current = 0;
-      setConnected(true);
-      samplesRef.current = [];
-
-      for (let i = 0; i < 5; i += 1) {
-        window.setTimeout(() => {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'sync:ping', clientTime: Date.now() }));
-          }
-        }, i * 80);
-      }
-
-      const storedAuthToken = sessionStorage.getItem(getRoomAuthStorageKey(roomId)) || undefined;
-
-      ws.send(
-        JSON.stringify({
-          type: 'room:join',
-          roomId,
-          deviceId,
-          deviceName: localDeviceNameRef.current,
-          platform: detectPlatformLabel(),
-          password: pendingPasswordRef.current,
-          authToken: storedAuthToken,
-        } satisfies ClientWsMessage),
-      );
-
-      if (pingIntervalRef.current !== null) {
-        clearInterval(pingIntervalRef.current);
-      }
-      pingIntervalRef.current = window.setInterval(() => {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'sync:ping', clientTime: Date.now() }));
-        }
-      }, 4000);
-    };
-
-    ws.onmessage = (event) => {
-      let msg: ServerWsMessage;
+  const syncPublicDirectory = useCallback(
+    async (partial: Record<string, unknown>) => {
+      const state = roomStateRef.current;
+      if (!state || state.visibility !== 'public' || !isFirebaseConfigured) return;
       try {
-        msg = JSON.parse(event.data as string) as ServerWsMessage;
+        const db = getFirebaseDb();
+        await update(ref(db, `roomDirectory/${state.roomId}`), {
+          ...partial,
+          updatedAt: Date.now(),
+        });
       } catch {
-        return;
+        // Non-critical directory summary update
+      }
+    },
+    [],
+  );
+
+  const claimMemberSlot = useCallback(
+    async (targetRoomId: string, uid: string, maxCapacity: number): Promise<number | null> => {
+      const db = getFirebaseDb();
+      const [slotsSnap, devicesSnap] = await Promise.all([
+        get(ref(db, `rooms/${targetRoomId}/slots`)),
+        get(ref(db, `rooms/${targetRoomId}/devices`)),
+      ]);
+
+      const slotsVal = slotsSnap.exists()
+        ? (slotsSnap.val() as Record<string, { uid?: string; slot?: number }>)
+        : {};
+      const devicesVal = devicesSnap.exists()
+        ? (devicesSnap.val() as Record<string, { online?: boolean }>)
+        : {};
+
+      const candidate = findAvailableSlotIndex(slotsVal, devicesVal, uid, maxCapacity);
+      if (candidate.reuseSlot !== undefined) {
+        return candidate.reuseSlot;
       }
 
-      if (msg.type === 'sync:pong') {
-        recordClockSample(msg.clientTime, msg.serverTime);
-        return;
-      }
-
-      if (msg.type === 'room:state') {
-        setRoomState(msg.state);
-        if (typeof msg.yourUploadToken === 'string') {
-          uploadTokenRef.current = msg.yourUploadToken;
-          setUploadToken(msg.yourUploadToken);
-        }
-        setPasswordRequired(false);
-        setError(null);
-        setErrorCode(null);
-        pendingPasswordRef.current = undefined;
-        return;
-      }
-
-      if (msg.type === 'room:kicked') {
-        stopReconnectRef.current = true;
-        sessionStorage.removeItem(getRoomAuthStorageKey(roomId));
-        setKickedReason(msg.reason);
-        setRoomState(null);
-        uploadTokenRef.current = '';
-        setUploadToken('');
-        ws.close();
-        return;
-      }
-
-      if (msg.type === 'room:error') {
-        setError(msg.message);
-        setErrorCode(msg.code ?? null);
-        if (msg.code === 'PASSWORD_REQUIRED') {
-          sessionStorage.removeItem(getRoomAuthStorageKey(roomId));
-          setPasswordRequired(true);
-          stopReconnectRef.current = true;
-        }
-        if (msg.code === 'ROOM_NOT_FOUND' || msg.code === 'INVALID_ROOM' || msg.code === 'ROOM_FULL') {
-          stopReconnectRef.current = true;
-        }
-      }
-    };
-
-    ws.onclose = () => {
-      setConnected(false);
-      if (pingIntervalRef.current !== null) {
-        clearInterval(pingIntervalRef.current);
-        pingIntervalRef.current = null;
-      }
-      if (unmountedRef.current || stopReconnectRef.current) return;
-
-      if (!wsEverOpenedRef.current) {
-        wsFailureCountRef.current += 1;
-        void (async () => {
-          let websocketSupported = true;
-          try {
-            const resp = await fetchApi('/api/health');
-            if (resp.ok) {
-              const health = (await resp.json()) as { websocketSupported?: boolean };
-              if (health.websocketSupported === false) {
-                websocketSupported = false;
-              }
+      if (candidate.freeSlot !== undefined) {
+        for (let i = candidate.freeSlot; i < maxCapacity; i += 1) {
+          const slotRef = ref(db, `rooms/${targetRoomId}/slots/${i}`);
+          const tx = await runTransaction(slotRef, (current) => {
+            if (current === null) {
+              return { uid, slot: i };
             }
-          } catch {
-            // Backend unreachable right now; retry cleanly below
+            return undefined;
+          });
+          if (tx.committed) {
+            return i;
           }
-          if (unmountedRef.current || stopReconnectRef.current) return;
+        }
+      }
 
-          if (!websocketSupported) {
-            stopReconnectRef.current = true;
-            setErrorCode('WS_UNAVAILABLE');
-            setError(
-              'Real-time WebSocket server is unavailable on serverless hosting. Configure VITE_API_BASE_URL to your persistent Node/WebSocket backend.',
-            );
+      for (let i = 0; i < maxCapacity; i += 1) {
+        const curSlotsSnap = await get(ref(db, `rooms/${targetRoomId}/slots/${i}`));
+        const curDevicesSnap = await get(ref(db, `rooms/${targetRoomId}/devices`));
+        const latestDevices = curDevicesSnap.exists()
+          ? (curDevicesSnap.val() as Record<string, { online?: boolean }>)
+          : {};
+        const holderUid = curSlotsSnap.exists()
+          ? (curSlotsSnap.val() as { uid?: string })?.uid
+          : undefined;
+        if (!holderUid || latestDevices[holderUid]?.online !== true) {
+          if (curSlotsSnap.exists()) {
+            await set(ref(db, `rooms/${targetRoomId}/slots/${i}`), null);
+          }
+          const tx = await runTransaction(ref(db, `rooms/${targetRoomId}/slots/${i}`), (current) => {
+            if (current === null) {
+              return { uid, slot: i };
+            }
+            return undefined;
+          });
+          if (tx.committed) {
+            return i;
+          }
+        }
+      }
+
+      return null;
+    },
+    [],
+  );
+
+  const attachRoomListeners = useCallback(
+    async (gen: number) => {
+      if (!isFirebaseConfigured) {
+        setConnectionStatus('unavailable');
+        setConnected(false);
+        setErrorCode('FIREBASE_NOT_CONFIGURED');
+        setError(
+          'Firebase Realtime Database is not configured. Add VITE_FIREBASE_* environment variables.',
+        );
+        return;
+      }
+
+      if (!roomId || roomId.length < 4) {
+        setConnectionStatus('unavailable');
+        setErrorCode('INVALID_ROOM');
+        setError('Invalid room code.');
+        return;
+      }
+
+      roomUnsubRef.current?.();
+      roomUnsubRef.current = null;
+      kickedUnsubRef.current?.();
+      kickedUnsubRef.current = null;
+
+      setConnectionStatus('connecting');
+
+      try {
+        const user = await ensureSignedIn();
+        if (unmountedRef.current || gen !== joinGenerationRef.current) return;
+
+        const uid = user.uid;
+        deviceIdRef.current = uid;
+        setDeviceId(uid);
+
+        const db = getFirebaseDb();
+        const metaSnap = await get(ref(db, `roomMeta/${roomId}`));
+        if (unmountedRef.current || gen !== joinGenerationRef.current) return;
+
+        if (!metaSnap.exists()) {
+          setConnectionStatus('unavailable');
+          setConnected(false);
+          setErrorCode('ROOM_NOT_FOUND');
+          setError(`Room "${roomId}" was not found or has ended.`);
+          return;
+        }
+
+        const headerMeta = metaSnap.val() as RoomHeaderMeta;
+        const kickedSnap = await get(ref(db, `rooms/${roomId}/kicked/${uid}`));
+        if (unmountedRef.current || gen !== joinGenerationRef.current) return;
+        if (kickedSnap.exists()) {
+          kickedRef.current = true;
+          setKickedReason('You were removed from this room by the host.');
+          setConnectionStatus('unavailable');
+          return;
+        }
+
+        const memberSnap = await get(ref(db, `rooms/${roomId}/members/${uid}`));
+        if (unmountedRef.current || gen !== joinGenerationRef.current) return;
+
+        if (!memberSnap.exists()) {
+          if (headerMeta.hasPassword) {
+            setPasswordRequired(true);
+            setConnectionStatus('connecting');
             return;
           }
+          await set(ref(db, `rooms/${roomId}/members/${uid}`), {
+            joinedAt: Date.now(),
+          });
+        }
 
-          if (wsFailureCountRef.current >= 3) {
-            setErrorCode('WS_DISCONNECTED');
-            setError('Unable to reach real-time sync server. Retrying connection...');
+        const maxCap = Math.max(2, Math.min(50, Number(headerMeta.maxCapacity) || 16));
+        const slot = await claimMemberSlot(roomId, uid, maxCap);
+        if (unmountedRef.current || gen !== joinGenerationRef.current) return;
+
+        if (slot === null) {
+          setConnectionStatus('unavailable');
+          setErrorCode('ROOM_FULL');
+          setError(`Room "${roomId}" is full (${maxCap} speakers max).`);
+          return;
+        }
+
+        mySlotRef.current = slot;
+
+        const existingDeviceSnap = await get(ref(db, `rooms/${roomId}/devices/${uid}`));
+        const existingJoinedAt =
+          existingDeviceSnap.exists() && typeof existingDeviceSnap.val()?.joinedAt === 'number'
+            ? (existingDeviceSnap.val().joinedAt as number)
+            : Date.now();
+        myJoinedAtRef.current = existingJoinedAt;
+
+        const roomMetaSnap = await get(ref(db, `rooms/${roomId}/meta`));
+        const currentHostUid = roomMetaSnap.exists()
+          ? String(roomMetaSnap.val()?.hostUid || headerMeta.ownerUid)
+          : headerMeta.ownerUid;
+
+        await set(ref(db, `rooms/${roomId}/devices/${uid}`), {
+          id: uid,
+          slot,
+          name: localDeviceNameRef.current,
+          platform: detectPlatformLabel(),
+          rttMs: rttRef.current,
+          offsetMs: clockOffsetRef.current,
+          driftMs: 0,
+          audioReady: false,
+          isHost: currentHostUid === uid,
+          online: true,
+          joinedAt: existingJoinedAt,
+          lastSeenAt: serverTimestamp(),
+        });
+
+        registerDisconnectHandlers(roomId, uid, slot);
+
+        kickedUnsubRef.current = onValue(ref(db, `rooms/${roomId}/kicked/${uid}`), (snap) => {
+          if (snap.exists() && !kickedRef.current) {
+            kickedRef.current = true;
+            setKickedReason('You were removed from this room by the host.');
+            setRoomState(null);
+            setConnected(false);
+            setConnectionStatus('unavailable');
           }
+        });
 
-          const backoffMs = Math.min(4000, 900 * wsFailureCountRef.current);
-          reconnectTimerRef.current = window.setTimeout(() => {
-            connect();
-          }, backoffMs);
-        })();
-        return;
+        roomUnsubRef.current = onValue(
+          ref(db, `rooms/${roomId}`),
+          (snap) => {
+            if (unmountedRef.current || kickedRef.current) return;
+            if (!snap.exists()) {
+              if (!leavingExplicitlyRef.current) {
+                setRoomState(null);
+                setErrorCode('ROOM_NOT_FOUND');
+                setError('This listening session has ended.');
+                setConnectionStatus('unavailable');
+              }
+              return;
+            }
+
+            const raw = snap.val() as RawRtdbRoom;
+            rawRoomRef.current = raw;
+            const mapped = mapRtdbRoomToState(roomId, raw);
+            if (!mapped) return;
+
+            setRoomState(mapped);
+            roomStateRef.current = mapped;
+            setPasswordRequired(false);
+            setError(null);
+            setErrorCode(null);
+
+            const nextHostUid = pickNextHostUid(mapped.devices, mapped.hostDeviceId);
+            if (nextHostUid === uid && mapped.hostDeviceId !== uid) {
+              void set(ref(db, `rooms/${roomId}/meta/hostUid`), uid);
+            }
+
+            if (mapped.visibility === 'public' && mapped.hostDeviceId === uid) {
+              const onlineCount = mapped.devices.filter((d) => d.online).length;
+              const currentTrackTitle =
+                mapped.queue[mapped.currentTrackIndex]?.title || 'Beat Crate';
+              void update(ref(db, `roomDirectory/${roomId}`), {
+                memberCount: onlineCount,
+                isPlaying: mapped.isPlaying,
+                currentTrackTitle,
+                updatedAt: Date.now(),
+              });
+            }
+          },
+          (err) => {
+            void (async () => {
+              if (unmountedRef.current || leavingExplicitlyRef.current) return;
+              try {
+                const kSnap = await get(ref(db, `rooms/${roomId}/kicked/${uid}`));
+                if (kSnap.exists()) {
+                  kickedRef.current = true;
+                  setKickedReason('You were removed from this room by the host.');
+                  setRoomState(null);
+                  setConnectionStatus('unavailable');
+                  return;
+                }
+              } catch {
+                // Fall back to standard Firebase error message
+              }
+              setConnectionStatus('unavailable');
+              setError(formatFirebaseError(err, 'Unable to sync room state from Firebase.'));
+            })();
+          },
+        );
+      } catch (err) {
+        if (unmountedRef.current || gen !== joinGenerationRef.current) return;
+        setConnectionStatus('unavailable');
+        setConnected(false);
+        setError(formatFirebaseError(err, 'Unable to connect to listening room.'));
       }
+    },
+    [claimMemberSlot, registerDisconnectHandlers, roomId],
+  );
 
-      reconnectTimerRef.current = window.setTimeout(() => {
-        connect();
-      }, 1500);
-    };
-  }, [deviceId, recordClockSample, roomId]);
-
+  // Global Firebase connection & serverTimeOffset listeners + RTT probe
   useEffect(() => {
     unmountedRef.current = false;
-    stopReconnectRef.current = false;
-    wsEverOpenedRef.current = false;
-    wsFailureCountRef.current = 0;
-    connect();
+    leavingExplicitlyRef.current = false;
+    kickedRef.current = false;
+    hasConnectedOnceRef.current = false;
+
+    if (!isFirebaseConfigured) {
+      setConnectionStatus('unavailable');
+      setConnected(false);
+      setErrorCode('FIREBASE_NOT_CONFIGURED');
+      setError(
+        'Firebase Realtime Database is not configured. Add VITE_FIREBASE_* environment variables.',
+      );
+      return;
+    }
+
+    const db = getFirebaseDb();
+
+    connectedUnsubRef.current = onValue(ref(db, '.info/connected'), (snap) => {
+      const isNowConnected = Boolean(snap.val());
+      setConnected(isNowConnected);
+      if (isNowConnected) {
+        hasConnectedOnceRef.current = true;
+        setConnectionStatus('connected');
+        if (deviceIdRef.current && mySlotRef.current !== null) {
+          registerDisconnectHandlers(roomId, deviceIdRef.current, mySlotRef.current);
+          void update(ref(db, `rooms/${roomId}/devices/${deviceIdRef.current}`), {
+            online: true,
+            lastSeenAt: serverTimestamp(),
+          });
+        }
+      } else {
+        setConnectionStatus(hasConnectedOnceRef.current ? 'reconnecting' : 'connecting');
+      }
+    });
+
+    offsetUnsubRef.current = onValue(ref(db, '.info/serverTimeOffset'), (snap) => {
+      const offset = Math.round(Number(snap.val()) || 0);
+      clockOffsetRef.current = offset;
+      setClockOffsetMs(offset);
+    });
+
+    const measureRtt = async () => {
+      const start = performance.now();
+      try {
+        await fetchApi('/api/health', { cache: 'no-store' });
+        const elapsed = Math.max(1, Math.round(performance.now() - start));
+        rttRef.current = elapsed;
+        setRttMs(elapsed);
+      } catch {
+        // Keep last measured RTT
+      }
+    };
+    void measureRtt();
+    const rttTimer = window.setInterval(() => {
+      void measureRtt();
+    }, 25_000);
+
+    const gen = ++joinGenerationRef.current;
+    void attachRoomListeners(gen);
+
     return () => {
       unmountedRef.current = true;
-      clearAllTimers();
-      wsRef.current?.close();
+      window.clearInterval(rttTimer);
+      connectedUnsubRef.current?.();
+      offsetUnsubRef.current?.();
+      roomUnsubRef.current?.();
+      kickedUnsubRef.current?.();
     };
-  }, [clearAllTimers, connect]);
+  }, [attachRoomListeners, registerDisconnectHandlers, roomId]);
 
   const submitRoomPassword = useCallback(
     async (password: string): Promise<string | null> => {
       try {
-        const resp = await fetchApi(`/api/rooms/${encodeURIComponent(roomId)}/verify`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ password }),
-        });
-        if (!resp.ok) {
-          const errInfo = await readApiError(resp, 'Incorrect room password.');
-          return errInfo.message;
-        }
-        const data = (await resp.json().catch(() => ({}))) as { authToken?: string };
-        if (typeof data.authToken === 'string' && data.authToken) {
-          sessionStorage.setItem(getRoomAuthStorageKey(roomId), data.authToken);
-        }
-        pendingPasswordRef.current = password;
+        await unlockPrivateRoom(roomId, password);
         setPasswordRequired(false);
         setError(null);
         setErrorCode(null);
-        stopReconnectRef.current = false;
-
-        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-          sendMessage({
-            type: 'room:join',
-            roomId,
-            deviceId,
-            deviceName: localDeviceName,
-            platform: detectPlatformLabel(),
-            password,
-            authToken: data.authToken,
-          });
-        } else {
-          connect();
-        }
+        const gen = ++joinGenerationRef.current;
+        await attachRoomListeners(gen);
         return null;
-      } catch {
-        return 'Unable to reach room server to verify password.';
+      } catch (err) {
+        return err instanceof Error ? err.message : 'Incorrect room password.';
       }
     },
-    [connect, deviceId, localDeviceName, roomId, sendMessage],
+    [attachRoomListeners, roomId],
   );
 
   const leaveRoomExplicitly = useCallback(() => {
-    stopReconnectRef.current = true;
-    clearAllTimers();
-    sendMessage({ type: 'room:leave' });
-    wsRef.current?.close();
-  }, [clearAllTimers, sendMessage]);
+    leavingExplicitlyRef.current = true;
+    roomUnsubRef.current?.();
+    kickedUnsubRef.current?.();
+
+    const uid = deviceIdRef.current;
+    const slot = mySlotRef.current;
+    const state = roomStateRef.current;
+    const raw = rawRoomRef.current;
+    if (!uid || !isFirebaseConfigured) return;
+
+    const db = getFirebaseDb();
+    void (async () => {
+      try {
+        const onlineOthers = (state?.devices || []).filter((d) => d.online && d.id !== uid);
+        const ownerUid = raw?.meta?.ownerUid || '';
+
+        if (onlineOthers.length === 0 && ownerUid === uid) {
+          await set(ref(db, `rooms/${roomId}`), null);
+          if (state?.visibility === 'public') {
+            await set(ref(db, `roomDirectory/${roomId}`), null);
+          }
+          await set(ref(db, `roomSecrets/${roomId}`), null);
+          await set(ref(db, `roomMeta/${roomId}`), null);
+          return;
+        }
+
+        const updates: Record<string, unknown> = {
+          [`rooms/${roomId}/devices/${uid}/online`]: false,
+          [`rooms/${roomId}/devices/${uid}/lastSeenAt`]: Date.now(),
+        };
+        if (slot !== null) {
+          updates[`rooms/${roomId}/slots/${slot}`] = null;
+        }
+        if (state?.visibility === 'public') {
+          updates[`roomDirectory/${roomId}/memberCount`] = onlineOthers.length;
+          updates[`roomDirectory/${roomId}/updatedAt`] = Date.now();
+        }
+        await update(ref(db), updates);
+      } catch {
+        // Best-effort cleanup on explicit leave
+      }
+    })();
+  }, [roomId]);
+
+  const canControlPlayback = useCallback((): boolean => {
+    const state = roomStateRef.current;
+    const uid = deviceIdRef.current;
+    if (!state || !uid) return false;
+    if (state.controlMode === 'host_only' && state.hostDeviceId !== uid) {
+      setError('Only the host can control playback in Host-Only mode.');
+      return false;
+    }
+    return true;
+  }, []);
+
+  const writePlayback = useCallback(
+    async (next: {
+      currentTrackId: string;
+      isPlaying: boolean;
+      anchorPositionSec: number;
+      anchorServerTime: number;
+      trackTitleForDir?: string;
+    }) => {
+      const uid = deviceIdRef.current;
+      if (!uid || !isFirebaseConfigured) return;
+      const db = getFirebaseDb();
+      const prevVersion = Number(rawRoomRef.current?.playback?.version) || 0;
+
+      try {
+        await set(ref(db, `rooms/${roomId}/playback`), {
+          currentTrackId: next.currentTrackId,
+          isPlaying: next.isPlaying,
+          anchorPositionSec: Math.max(0, Number(next.anchorPositionSec) || 0),
+          anchorServerTime: next.anchorServerTime,
+          version: prevVersion + 1,
+          updatedBy: uid,
+          updatedAt: serverTimestamp(),
+        });
+        await syncPublicDirectory({
+          isPlaying: next.isPlaying,
+          ...(next.trackTitleForDir ? { currentTrackTitle: next.trackTitleForDir } : {}),
+        });
+      } catch (err) {
+        setError(formatFirebaseError(err, 'Unable to update playback state.'));
+      }
+    },
+    [roomId, syncPublicDirectory],
+  );
 
   const play = useCallback(
-    (positionSec?: number) => sendMessage({ type: 'playback:play', positionSec }),
-    [sendMessage],
+    (positionSec?: number) => {
+      const state = roomStateRef.current;
+      if (!state || !canControlPlayback()) return;
+      const track = state.queue[state.currentTrackIndex] ?? state.queue[0];
+      if (!track) return;
+
+      const serverNow = Date.now() + clockOffsetRef.current;
+      const pos =
+        typeof positionSec === 'number' && Number.isFinite(positionSec)
+          ? Math.max(0, Math.min(track.durationSec, positionSec))
+          : state.anchorPositionSec;
+
+      void writePlayback({
+        currentTrackId: track.id,
+        isPlaying: true,
+        anchorPositionSec: pos,
+        anchorServerTime: serverNow + 120,
+        trackTitleForDir: track.title,
+      });
+    },
+    [canControlPlayback, writePlayback],
   );
 
   const pause = useCallback(
-    (positionSec: number) => sendMessage({ type: 'playback:pause', positionSec }),
-    [sendMessage],
+    (positionSec: number) => {
+      const state = roomStateRef.current;
+      if (!state || !canControlPlayback()) return;
+      const track = state.queue[state.currentTrackIndex] ?? state.queue[0];
+      if (!track) return;
+
+      const serverNow = Date.now() + clockOffsetRef.current;
+      const pos = Math.max(0, Math.min(track.durationSec, Number(positionSec) || 0));
+
+      void writePlayback({
+        currentTrackId: track.id,
+        isPlaying: false,
+        anchorPositionSec: pos,
+        anchorServerTime: serverNow,
+        trackTitleForDir: track.title,
+      });
+    },
+    [canControlPlayback, writePlayback],
   );
 
   const seek = useCallback(
-    (positionSec: number) => sendMessage({ type: 'playback:seek', positionSec }),
-    [sendMessage],
+    (positionSec: number) => {
+      const state = roomStateRef.current;
+      if (!state || !canControlPlayback()) return;
+      const track = state.queue[state.currentTrackIndex] ?? state.queue[0];
+      if (!track) return;
+
+      const serverNow = Date.now() + clockOffsetRef.current;
+      const pos = Math.max(0, Math.min(track.durationSec, Number(positionSec) || 0));
+
+      void writePlayback({
+        currentTrackId: track.id,
+        isPlaying: state.isPlaying,
+        anchorPositionSec: pos,
+        anchorServerTime: serverNow + (state.isPlaying ? 90 : 0),
+        trackTitleForDir: track.title,
+      });
+    },
+    [canControlPlayback, writePlayback],
   );
 
   const selectTrack = useCallback(
-    (index: number, autoPlay = true) => sendMessage({ type: 'queue:select', index, autoPlay }),
-    [sendMessage],
+    (index: number, autoPlay = true) => {
+      const state = roomStateRef.current;
+      if (!state || !canControlPlayback()) return;
+      const target = state.queue[index];
+      if (!target) return;
+
+      const serverNow = Date.now() + clockOffsetRef.current;
+      void writePlayback({
+        currentTrackId: target.id,
+        isPlaying: autoPlay,
+        anchorPositionSec: 0,
+        anchorServerTime: serverNow + (autoPlay ? 120 : 0),
+        trackTitleForDir: target.title,
+      });
+    },
+    [canControlPlayback, writePlayback],
+  );
+
+  const addCustomTrack = useCallback(
+    async (track: Track) => {
+      const state = roomStateRef.current;
+      const uid = deviceIdRef.current;
+      if (!state || !uid || !isFirebaseConfigured) return;
+      if (state.controlMode === 'host_only' && state.hostDeviceId !== uid) {
+        setError('Only the host can add tracks in Host-Only mode.');
+        return;
+      }
+
+      try {
+        const db = getFirebaseDb();
+        const payload = omitUndefined({
+          ...track,
+          addedBy: localDeviceNameRef.current,
+          addedByDeviceId: uid,
+          votes: undefined,
+        });
+        await set(ref(db, `rooms/${roomId}/queue/${track.id}`), payload);
+
+        if (state.queue.length === 0) {
+          await writePlayback({
+            currentTrackId: track.id,
+            isPlaying: false,
+            anchorPositionSec: 0,
+            anchorServerTime: Date.now() + clockOffsetRef.current,
+            trackTitleForDir: track.title,
+          });
+        }
+      } catch (err) {
+        setError(formatFirebaseError(err, 'Unable to add track to playlist.'));
+      }
+    },
+    [roomId, writePlayback],
   );
 
   const addBuiltinTrack = useCallback(
-    (builtinKey: BuiltinBeatKey) =>
-      sendMessage({ type: 'queue:add_builtin', builtinKey }),
-    [sendMessage],
+    (builtinKey: BuiltinBeatKey) => {
+      const uid = deviceIdRef.current;
+      if (!uid) return;
+      const meta = BUILTIN_CATALOG[builtinKey];
+      if (!meta) return;
+      const now = Date.now();
+      const track: Track = {
+        ...meta,
+        id: `builtin-${builtinKey}-${now}`,
+        addedBy: localDeviceNameRef.current,
+        addedByDeviceId: uid,
+        votes: [],
+        addedAt: now,
+      };
+      void addCustomTrack(track);
+    },
+    [addCustomTrack],
   );
 
   const addUrlTrack = useCallback(
-    (url: string, title?: string, artist?: string) =>
-      sendMessage({ type: 'queue:add_url', url, title, artist }),
-    [sendMessage],
+    async (url: string, title?: string, artist?: string) => {
+      const state = roomStateRef.current;
+      const uid = deviceIdRef.current;
+      if (!state || !uid) return;
+      if (state.controlMode === 'host_only' && state.hostDeviceId !== uid) {
+        setError('Only the host can add tracks in Host-Only mode.');
+        return;
+      }
+
+      try {
+        const resp = await fetchApi('/api/tracks/resolve', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            url,
+            title,
+            artist,
+            addedBy: localDeviceNameRef.current,
+            addedByDeviceId: uid,
+          }),
+        });
+        if (!resp.ok) {
+          const errInfo = await readApiError(resp, 'Unable to resolve track URL.');
+          setError(errInfo.message);
+          return;
+        }
+        const data = (await resp.json()) as { track?: Track };
+        if (!data.track) {
+          setError('Track metadata service returned an empty track.');
+          return;
+        }
+        await addCustomTrack(data.track);
+      } catch {
+        setError('Unable to reach track resolver API. Check your connection and try again.');
+      }
+    },
+    [addCustomTrack],
   );
 
   const voteTrack = useCallback(
-    (trackId: string) => sendMessage({ type: 'queue:vote', trackId }),
-    [sendMessage],
+    (trackId: string) => {
+      const state = roomStateRef.current;
+      const uid = deviceIdRef.current;
+      if (!state || !uid || !isFirebaseConfigured) return;
+
+      const target = state.queue.find((t) => t.id === trackId);
+      if (!target) return;
+      const hasVoted = target.votes.includes(uid);
+      const db = getFirebaseDb();
+      void set(ref(db, `rooms/${roomId}/queue/${trackId}/votes/${uid}`), hasVoted ? null : true).catch(
+        (err) => setError(formatFirebaseError(err, 'Unable to vote on track.')),
+      );
+    },
+    [roomId],
   );
 
   const removeTrack = useCallback(
-    (trackId: string) => sendMessage({ type: 'queue:remove', trackId }),
-    [sendMessage],
+    (trackId: string) => {
+      const state = roomStateRef.current;
+      const uid = deviceIdRef.current;
+      if (!state || !uid || !isFirebaseConfigured) return;
+
+      const idx = state.queue.findIndex((t) => t.id === trackId);
+      if (idx === -1) return;
+      const target = state.queue[idx];
+      const isHost = state.hostDeviceId === uid;
+      const canRemove =
+        isHost || (state.controlMode === 'collaborative' && target.addedByDeviceId === uid);
+      if (!canRemove) {
+        setError('Only the host or track uploader can remove this track.');
+        return;
+      }
+
+      const db = getFirebaseDb();
+      void (async () => {
+        try {
+          await set(ref(db, `rooms/${roomId}/queue/${trackId}`), null);
+          const remaining = state.queue.filter((t) => t.id !== trackId);
+          if (idx === state.currentTrackIndex) {
+            const nextTrack = remaining[0];
+            if (nextTrack) {
+              await writePlayback({
+                currentTrackId: nextTrack.id,
+                isPlaying: false,
+                anchorPositionSec: 0,
+                anchorServerTime: Date.now() + clockOffsetRef.current,
+                trackTitleForDir: nextTrack.title,
+              });
+            } else {
+              await writePlayback({
+                currentTrackId: '',
+                isPlaying: false,
+                anchorPositionSec: 0,
+                anchorServerTime: Date.now() + clockOffsetRef.current,
+                trackTitleForDir: 'Playlist Empty',
+              });
+            }
+          }
+        } catch (err) {
+          setError(formatFirebaseError(err, 'Unable to remove track from queue.'));
+        }
+      })();
+    },
+    [roomId, writePlayback],
   );
 
   const renameDevice = useCallback(
     (name: string) => {
       const clean = name.trim().slice(0, 40);
+      const uid = deviceIdRef.current;
       if (!clean) return;
       sessionStorage.setItem('syncbeats_device_name', clean);
       setLocalDeviceName(clean);
-      sendMessage({ type: 'device:rename', name: clean });
+      if (!uid || !isFirebaseConfigured) return;
+
+      const db = getFirebaseDb();
+      void update(ref(db, `rooms/${roomId}/devices/${uid}`), {
+        name: clean,
+        lastSeenAt: serverTimestamp(),
+      }).catch((err) => setError(formatFirebaseError(err, 'Unable to rename speaker.')));
     },
-    [sendMessage],
+    [roomId],
   );
 
   const reportTelemetry = useCallback(
     (driftMs: number, audioReady: boolean) => {
-      sendMessage({
-        type: 'device:telemetry',
-        rttMs,
-        offsetMs: clockOffsetMs,
-        driftMs,
+      const uid = deviceIdRef.current;
+      if (!uid || mySlotRef.current === null || !isFirebaseConfigured) return;
+      const db = getFirebaseDb();
+      void update(ref(db, `rooms/${roomId}/devices/${uid}`), {
+        rttMs: rttRef.current,
+        offsetMs: clockOffsetRef.current,
+        driftMs: Math.round(driftMs * 10) / 10,
         audioReady,
-      });
+        online: true,
+        lastSeenAt: serverTimestamp(),
+      }).catch(() => undefined);
     },
-    [clockOffsetMs, rttMs, sendMessage],
+    [roomId],
+  );
+
+  const reportTrackDuration = useCallback(
+    (trackId: string, durationSec: number) => {
+      const state = roomStateRef.current;
+      if (!state || !canControlPlayback() || !isFirebaseConfigured) return;
+      if (!Number.isFinite(durationSec) || durationSec < 5 || durationSec > 43200) return;
+
+      const track = state.queue.find((t) => t.id === trackId);
+      if (!track || track.sourceType === 'builtin') return;
+      const rounded = Math.round(durationSec);
+      if (Math.abs(track.durationSec - rounded) <= 1) return;
+
+      const db = getFirebaseDb();
+      void set(ref(db, `rooms/${roomId}/queue/${trackId}/durationSec`), rounded).catch(
+        () => undefined,
+      );
+    },
+    [canControlPlayback, roomId],
   );
 
   const sendChat = useCallback(
     (text: string) => {
-      const clean = text.trim();
-      if (!clean) return;
-      sendMessage({ type: 'chat:send', text: clean });
+      const clean = text.trim().slice(0, 400);
+      const uid = deviceIdRef.current;
+      if (!clean || !uid || !isFirebaseConfigured) return;
+
+      const now = Date.now();
+      const msgId = `msg-${now}-${Math.random().toString(36).slice(2, 7)}`;
+      const db = getFirebaseDb();
+      void set(ref(db, `rooms/${roomId}/chat/${msgId}`), {
+        id: msgId,
+        deviceId: uid,
+        senderName: localDeviceNameRef.current,
+        text: clean,
+        timestamp: now,
+      }).catch((err) => setError(formatFirebaseError(err, 'Unable to send chat message.')));
     },
-    [sendMessage],
+    [roomId],
   );
 
   const transferHost = useCallback(
-    (targetDeviceId: string) => sendMessage({ type: 'host:transfer', targetDeviceId }),
-    [sendMessage],
+    (targetDeviceId: string) => {
+      const state = roomStateRef.current;
+      const uid = deviceIdRef.current;
+      if (!state || !uid || state.hostDeviceId !== uid || !isFirebaseConfigured) return;
+      if (!state.devices.some((d) => d.id === targetDeviceId)) return;
+
+      const targetDev = state.devices.find((d) => d.id === targetDeviceId);
+      const db = getFirebaseDb();
+      const sysId = `sys-${Date.now()}`;
+      void update(ref(db, `rooms/${roomId}`), {
+        'meta/hostUid': targetDeviceId,
+        'meta/updatedAt': Date.now(),
+        [`chat/${sysId}`]: {
+          id: sysId,
+          deviceId: uid,
+          senderName: 'SyncBeats',
+          text: `${targetDev?.name || 'Member'} is now the room host.`,
+          timestamp: Date.now(),
+          system: true,
+        },
+      }).catch((err) => setError(formatFirebaseError(err, 'Unable to transfer host.')));
+    },
+    [roomId],
   );
 
   const kickMember = useCallback(
-    (targetDeviceId: string) => sendMessage({ type: 'member:kick', targetDeviceId }),
-    [sendMessage],
+    (targetDeviceId: string) => {
+      const state = roomStateRef.current;
+      const uid = deviceIdRef.current;
+      if (!state || !uid || state.hostDeviceId !== uid || targetDeviceId === uid || !isFirebaseConfigured) {
+        return;
+      }
+
+      const raw = rawRoomRef.current;
+      const targetSlot = raw?.devices?.[targetDeviceId]?.slot;
+      const targetName = raw?.devices?.[targetDeviceId]?.name || 'Speaker';
+      const db = getFirebaseDb();
+      const sysId = `sys-${Date.now()}`;
+
+      const updates: Record<string, unknown> = {
+        [`kicked/${targetDeviceId}`]: true,
+        [`devices/${targetDeviceId}`]: null,
+        [`members/${targetDeviceId}`]: null,
+        [`chat/${sysId}`]: {
+          id: sysId,
+          deviceId: uid,
+          senderName: 'SyncBeats',
+          text: `${targetName} was removed from the room by the host.`,
+          timestamp: Date.now(),
+          system: true,
+        },
+      };
+      if (typeof targetSlot === 'number') {
+        updates[`slots/${targetSlot}`] = null;
+      }
+
+      void update(ref(db, `rooms/${roomId}`), updates).catch((err) =>
+        setError(formatFirebaseError(err, 'Unable to remove speaker from room.')),
+      );
+    },
+    [roomId],
   );
 
   const updateRoomSettings = useCallback(
-    (settings: { controlMode?: ControlMode; maxCapacity?: number; roomName?: string }) =>
-      sendMessage({ type: 'room:settings', ...settings }),
-    [sendMessage],
-  );
+    (settings: { controlMode?: ControlMode; maxCapacity?: number; roomName?: string }) => {
+      const state = roomStateRef.current;
+      const uid = deviceIdRef.current;
+      if (!state || !uid || state.hostDeviceId !== uid || !isFirebaseConfigured) return;
 
-  const reportTrackDuration = useCallback(
-    (trackId: string, durationSec: number) =>
-      sendMessage({ type: 'track:duration', trackId, durationSec }),
-    [sendMessage],
+      const updates: Record<string, unknown> = {
+        [`rooms/${roomId}/meta/updatedAt`]: Date.now(),
+      };
+      const dirUpdates: Record<string, unknown> = {};
+
+      if (settings.controlMode === 'collaborative' || settings.controlMode === 'host_only') {
+        updates[`rooms/${roomId}/meta/controlMode`] = settings.controlMode;
+        dirUpdates.controlMode = settings.controlMode;
+      }
+      if (typeof settings.maxCapacity === 'number' && Number.isFinite(settings.maxCapacity)) {
+        const cap = Math.max(2, Math.min(50, Math.round(settings.maxCapacity)));
+        updates[`rooms/${roomId}/meta/maxCapacity`] = cap;
+        updates[`roomMeta/${roomId}/maxCapacity`] = cap;
+        dirUpdates.maxCapacity = cap;
+      }
+      if (typeof settings.roomName === 'string' && settings.roomName.trim()) {
+        const cleanName = settings.roomName.trim().slice(0, 48);
+        updates[`rooms/${roomId}/meta/roomName`] = cleanName;
+        updates[`roomMeta/${roomId}/roomName`] = cleanName;
+        dirUpdates.roomName = cleanName;
+      }
+
+      const db = getFirebaseDb();
+      void update(ref(db), updates)
+        .then(() => syncPublicDirectory(dirUpdates))
+        .catch((err) => setError(formatFirebaseError(err, 'Unable to update room settings.')));
+    },
+    [roomId, syncPublicDirectory],
   );
 
   const clearError = useCallback(() => {
@@ -438,12 +977,12 @@ export function useSyncRoom(roomId: string) {
   return {
     roomState,
     connected,
+    connectionStatus,
     error,
     errorCode,
     passwordRequired,
     kickedReason,
     deviceId,
-    uploadToken,
     localDeviceName,
     clockOffsetMs,
     rttMs,
@@ -455,6 +994,7 @@ export function useSyncRoom(roomId: string) {
     selectTrack,
     addBuiltinTrack,
     addUrlTrack,
+    addCustomTrack,
     voteTrack,
     removeTrack,
     renameDevice,

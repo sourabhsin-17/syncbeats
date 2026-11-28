@@ -17,8 +17,13 @@ import {
   X,
 } from 'lucide-react';
 import { getBuiltinTrackUrl, LandingSyncDemoAudio } from '../lib/audioEngine';
-import { getRoomAuthStorageKey } from '../hooks/useSyncRoom';
-import { fetchApi, readApiError } from '../lib/config';
+import { isFirebaseConfigured, missingFirebaseEnvVars } from '../lib/firebase';
+import {
+  lookupRoomForJoin,
+  normalizeRoomCode,
+  subscribePublicRooms,
+  unlockPrivateRoom,
+} from '../lib/roomService';
 import { AmbientSoundCanvas } from './AmbientSoundCanvas';
 import { SignalMonitorDeck } from './SignalMonitorDeck';
 import { SignalPatchLab } from './SignalPatchLab';
@@ -152,8 +157,8 @@ const HERO_INDEX_COLS = [
 
 const STACK_TOOLKIT = [
   'Web Audio WAV',
-  'NTP Clock Anchor',
-  'WebSocket Mesh',
+  'Firebase RTDB Sync',
+  'Server Clock Offset',
   'Scrypt Room Locks',
   'MP3 & YouTube Cue',
   'Live Room Chat',
@@ -193,7 +198,7 @@ const FAQ_ITEMS = [
   },
   {
     q: 'What if some people are on 5G and others are on Wi-Fi?',
-    a: 'Every phone syncs directly to the room server clock over WebSockets, so someone on cellular data stays locked with laptops on Wi-Fi.',
+    a: 'Every phone syncs directly to Firebase Realtime Database server time offsets, so someone on cellular data stays locked with laptops on Wi-Fi.',
   },
   {
     q: 'Can we drop our own MP3s, WAVs, or YouTube tracks?',
@@ -219,6 +224,8 @@ export function LandingPage({
 
   const [publicRooms, setPublicRooms] = useState<PublicRoomSummary[]>([]);
   const [loadingRooms, setLoadingRooms] = useState(true);
+  const [roomsLoadError, setRoomsLoadError] = useState<string | null>(null);
+  const [roomsSubKey, setRoomsSubKey] = useState(0);
 
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [roomName, setRoomName] = useState('');
@@ -261,29 +268,37 @@ export function LandingPage({
 
   const demoAudioRef = useRef<LandingSyncDemoAudio | null>(null);
 
-  const fetchPublicRooms = useCallback(async () => {
+  const refreshPublicRooms = useCallback(() => {
     setLoadingRooms(true);
-    try {
-      const resp = await fetchApi('/api/rooms');
-      if (resp.ok) {
-        const data = (await resp.json()) as { rooms: PublicRoomSummary[] };
-        setPublicRooms(data.rooms || []);
-      }
-    } catch {
-      // Retain existing list
-    } finally {
-      setLoadingRooms(false);
-    }
+    setRoomsLoadError(null);
+    setRoomsSubKey((k) => k + 1);
   }, []);
 
   useEffect(() => {
+    setLoadingRooms(true);
+    setRoomsLoadError(null);
+    const unsub = subscribePublicRooms(
+      (rooms) => {
+        setPublicRooms(rooms);
+        setLoadingRooms(false);
+      },
+      (errMsg) => {
+        setRoomsLoadError(errMsg);
+        setLoadingRooms(false);
+      },
+    );
+    return () => {
+      unsub();
+    };
+  }, [roomsSubKey]);
+
+  useEffect(() => {
     demoAudioRef.current = new LandingSyncDemoAudio();
-    void fetchPublicRooms();
     return () => {
       demoAudioRef.current?.stop();
       crateAudioRef.current?.pause();
     };
-  }, [fetchPublicRooms]);
+  }, []);
 
   // Subtle hero typewriter effect (respects reduced motion)
   useEffect(() => {
@@ -413,7 +428,7 @@ export function LandingPage({
 
   const attemptJoinRoom = async (rawCode: string) => {
     if (isJoining) return;
-    const cleaned = rawCode.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const cleaned = normalizeRoomCode(rawCode);
     if (cleaned.length < 4) {
       setLocalJoinError('Enter a valid 4–10 character room code.');
       return;
@@ -422,34 +437,14 @@ export function LandingPage({
     setIsJoining(true);
     setLocalJoinError(null);
     try {
-      const storedAuth = sessionStorage.getItem(getRoomAuthStorageKey(cleaned));
-      const resp = await fetchApi(`/api/rooms/${encodeURIComponent(cleaned)}`, {
-        headers: storedAuth ? { 'x-room-auth': storedAuth } : undefined,
-      });
+      const { meta, alreadyMember, memberCount } = await lookupRoomForJoin(cleaned);
 
-      if (!resp.ok) {
-        const errInfo = await readApiError(resp, `Room "${cleaned}" was not found.`);
-        setLocalJoinError(errInfo.message);
+      if (memberCount >= meta.maxCapacity) {
+        setLocalJoinError(`Room "${cleaned}" is full (${meta.maxCapacity} speakers max).`);
         return;
       }
 
-      const data = (await resp.json()) as {
-        hasPassword?: boolean;
-        authorized?: boolean;
-        memberCount?: number;
-        maxCapacity?: number;
-      };
-
-      if (
-        typeof data.memberCount === 'number' &&
-        typeof data.maxCapacity === 'number' &&
-        data.memberCount >= data.maxCapacity
-      ) {
-        setLocalJoinError(`Room "${cleaned}" is full (${data.maxCapacity} speakers max).`);
-        return;
-      }
-
-      if (data.hasPassword && !data.authorized) {
+      if (meta.hasPassword && !alreadyMember) {
         setPasswordPromptRoomId(cleaned);
         setPasswordAttempt('');
         setPasswordError(null);
@@ -457,8 +452,12 @@ export function LandingPage({
       }
 
       onJoinRoom(cleaned);
-    } catch {
-      setLocalJoinError('Unable to reach room server. Check your connection and try again.');
+    } catch (err) {
+      setLocalJoinError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'Unable to reach Firebase Realtime Database. Check your connection and try again.',
+      );
     } finally {
       setIsJoining(false);
     }
@@ -475,25 +474,12 @@ export function LandingPage({
     setVerifyingPassword(true);
     setPasswordError(null);
     try {
-      const resp = await fetchApi(`/api/rooms/${encodeURIComponent(passwordPromptRoomId)}/verify`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: passwordAttempt }),
-      });
-      if (!resp.ok) {
-        const errInfo = await readApiError(resp, 'Incorrect room password.');
-        setPasswordError(errInfo.message);
-        return;
-      }
-      const payload = (await resp.json().catch(() => ({}))) as { authToken?: string };
       const targetCode = passwordPromptRoomId;
-      if (typeof payload.authToken === 'string' && payload.authToken) {
-        sessionStorage.setItem(getRoomAuthStorageKey(targetCode), payload.authToken);
-      }
+      await unlockPrivateRoom(targetCode, passwordAttempt);
       setPasswordPromptRoomId(null);
       onJoinRoom(targetCode);
-    } catch {
-      setPasswordError('Unable to reach server to verify password.');
+    } catch (err) {
+      setPasswordError(err instanceof Error && err.message ? err.message : 'Incorrect room password.');
     } finally {
       setVerifyingPassword(false);
     }
@@ -1289,7 +1275,7 @@ export function LandingPage({
                   <div className="flex items-center gap-2.5 shrink-0">
                     <button
                       type="button"
-                      onClick={() => void fetchPublicRooms()}
+                      onClick={refreshPublicRooms}
                       disabled={loadingRooms}
                       className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-[#F4F1EA] glass hover:border-[#67E8F9]/40 rounded-xl transition-colors cursor-pointer"
                     >
@@ -1306,7 +1292,17 @@ export function LandingPage({
                   </div>
                 </div>
 
-                {loadingRooms && publicRooms.length === 0 ? (
+                {!isFirebaseConfigured ? (
+                  <div className="glass rounded-2xl p-6 text-sm text-amber-200 border border-amber-500/30">
+                    Firebase Realtime Database is not configured. Add{' '}
+                    <span className="font-mono text-xs">{missingFirebaseEnvVars.join(', ')}</span>{' '}
+                    in Vercel environment variables and redeploy to enable live rooms.
+                  </div>
+                ) : roomsLoadError ? (
+                  <div className="glass rounded-2xl p-6 text-sm text-rose-300 border border-rose-500/30">
+                    {roomsLoadError}
+                  </div>
+                ) : loadingRooms && publicRooms.length === 0 ? (
                   <div className="glass rounded-2xl p-8 text-center text-sm text-[#A7A3C7]">
                     Checking active rooms...
                   </div>

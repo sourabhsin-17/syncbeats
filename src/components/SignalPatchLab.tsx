@@ -29,12 +29,12 @@ const PATCH_NODES: PatchNode[] = [
   {
     id: 'broker',
     code: 'NODE 02',
-    title: 'WebSocket Ping Mesh',
-    subtitle: 'RTT offset calibration',
+    title: 'Firebase RTDB Sync',
+    subtitle: 'Server time offset lock',
     accent: '#67E8F9',
     detail:
-      'Each browser continuously exchanges compact ping/pong timestamps to subtract cellular or Wi-Fi transit latency automatically.',
-    spec: '5G + Wi-Fi · Continuous RTT compensation',
+      'Each browser continuously tracks Firebase server time offsets so 5G cellular phones and Wi-Fi laptops hit playback anchors together.',
+    spec: '5G + Wi-Fi · Continuous offset calibration',
     x: 37,
     y: 58,
   },
@@ -45,7 +45,7 @@ const PATCH_NODES: PatchNode[] = [
     subtitle: 'WAV / MP3 / YouTube / Votes',
     accent: '#8B5CF6',
     detail:
-      'Decodes built-in hip-hop WAV stems, uploaded room MP3s, and YouTube streams with live upvote reordering and host permissions.',
+      'Decodes built-in hip-hop WAV stems, direct audio streams, and YouTube videos with live upvote reordering and host permissions.',
     spec: '44.1 kHz stereo · Duplicate lock',
     x: 64,
     y: 24,
@@ -58,7 +58,7 @@ const PATCH_NODES: PatchNode[] = [
     accent: '#5DCAA5',
     detail:
       'Safely joins iOS Safari, Android Chrome, and laptops via QR code with independent hardware volume sliders on every device.',
-    spec: 'Zero app install · Signed room cookies',
+    spec: 'Zero app install · Firebase Auth & RTDB rules',
     x: 88,
     y: 56,
   },

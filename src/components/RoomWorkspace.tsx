@@ -28,7 +28,7 @@ import {
   X,
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
-import { getRoomAuthStorageKey, useSyncRoom } from '../hooks/useSyncRoom';
+import { useSyncRoom } from '../hooks/useSyncRoom';
 import { getBuiltinTrackUrl } from '../lib/audioEngine';
 import { fetchApi, readApiError, resolveMediaUrl } from '../lib/config';
 import { YouTubeSyncPlayer } from './YouTubeSyncPlayer';
@@ -101,12 +101,12 @@ export function RoomWorkspace({ roomId, onLeaveRoom }: RoomWorkspaceProps) {
   const {
     roomState,
     connected,
+    connectionStatus,
     error,
     errorCode,
     passwordRequired,
     kickedReason,
     deviceId,
-    uploadToken,
     localDeviceName,
     clockOffsetMs,
     rttMs,
@@ -118,6 +118,7 @@ export function RoomWorkspace({ roomId, onLeaveRoom }: RoomWorkspaceProps) {
     selectTrack,
     addBuiltinTrack,
     addUrlTrack,
+    addCustomTrack,
     voteTrack,
     removeTrack,
     renameDevice,
@@ -164,6 +165,25 @@ export function RoomWorkspace({ roomId, onLeaveRoom }: RoomWorkspaceProps) {
   const [passwordAttempt, setPasswordAttempt] = useState<string>('');
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const [verifyingPassword, setVerifyingPassword] = useState<boolean>(false);
+  const [ephemeralMediaSupported, setEphemeralMediaSupported] = useState<boolean>(true);
+
+  useEffect(() => {
+    let active = true;
+    void fetchApi('/api/health')
+      .then(async (resp) => {
+        if (!resp.ok || !active) return;
+        const data = (await resp.json().catch(() => ({}))) as {
+          ephemeralMediaSupported?: boolean;
+        };
+        if (active && typeof data.ephemeralMediaSupported === 'boolean') {
+          setEphemeralMediaSupported(data.ephemeralMediaSupported);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const currentTrack: Track | undefined = useMemo(() => {
     if (!roomState || roomState.queue.length === 0) return undefined;
@@ -508,7 +528,7 @@ export function RoomWorkspace({ roomId, onLeaveRoom }: RoomWorkspaceProps) {
   const handleAddUrlSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!trackUrlInput.trim()) return;
-    addUrlTrack(trackUrlInput.trim(), trackTitleInput.trim(), trackArtistInput.trim());
+    void addUrlTrack(trackUrlInput.trim(), trackTitleInput.trim(), trackArtistInput.trim());
     setTrackUrlInput('');
     setTrackTitleInput('');
     setTrackArtistInput('');
@@ -530,15 +550,12 @@ export function RoomWorkspace({ roomId, onLeaveRoom }: RoomWorkspaceProps) {
     try {
       const durationSec = await readAudioDuration(file);
       const cleanTitle = file.name.replace(/\.[^/.]+$/, '').slice(0, 80) || 'Uploaded Track';
-      const storedRoomAuth = sessionStorage.getItem(getRoomAuthStorageKey(roomId)) || '';
       const resp = await fetchApi(`/api/rooms/${encodeURIComponent(roomId)}/upload`, {
         method: 'POST',
         headers: {
           'Content-Type': file.type || 'audio/mpeg',
           'X-Requested-With': 'XMLHttpRequest',
-          'x-device-id': deviceId,
-          'x-device-token': uploadToken,
-          ...(storedRoomAuth ? { 'x-room-auth': storedRoomAuth } : {}),
+          'x-device-id': deviceId || 'local',
           'x-track-title': encodeURIComponent(cleanTitle),
           'x-track-artist': encodeURIComponent('Shared File'),
           'x-added-by': encodeURIComponent(localDeviceName),
@@ -550,6 +567,10 @@ export function RoomWorkspace({ roomId, onLeaveRoom }: RoomWorkspaceProps) {
       if (!resp.ok) {
         const errInfo = await readApiError(resp, 'Upload failed.');
         throw new Error(errInfo.message);
+      }
+      const data = (await resp.json()) as { track?: Track };
+      if (data.track) {
+        await addCustomTrack(data.track);
       }
       setShowAddTrack(false);
     } catch (err) {
@@ -648,13 +669,19 @@ export function RoomWorkspace({ roomId, onLeaveRoom }: RoomWorkspaceProps) {
 
   if (
     !roomState &&
-    (errorCode === 'ROOM_NOT_FOUND' || errorCode === 'INVALID_ROOM' || errorCode === 'ROOM_FULL')
+    (errorCode === 'ROOM_NOT_FOUND' ||
+      errorCode === 'INVALID_ROOM' ||
+      errorCode === 'ROOM_FULL' ||
+      errorCode === 'FIREBASE_NOT_CONFIGURED' ||
+      connectionStatus === 'unavailable')
   ) {
     return (
       <div className="min-h-screen bg-[#06050E] text-[#E6EDF7] flex items-center justify-center p-6">
         <div className="w-full max-w-md rounded-xl glass p-7 text-center">
           <h1 className="font-display text-xl font-semibold text-white">Unable to Join Room</h1>
-          <p className="mt-2 text-sm text-zinc-400">{error}</p>
+          <p className="mt-2 text-sm text-zinc-400">
+            {error || 'Real-time database connection unavailable.'}
+          </p>
           <button
             type="button"
             onClick={onLeaveRoom}
@@ -772,7 +799,15 @@ export function RoomWorkspace({ roomId, onLeaveRoom }: RoomWorkspaceProps) {
                 {onlineCount}/{roomState?.maxCapacity ?? 16} speakers
               </span>
               <span aria-hidden="true">·</span>
-              <span>{connected ? 'Connected' : 'Reconnecting...'}</span>
+              <span>
+                {connectionStatus === 'connected'
+                  ? 'Connected'
+                  : connectionStatus === 'connecting'
+                    ? 'Connecting...'
+                    : connectionStatus === 'reconnecting'
+                      ? 'Reconnecting...'
+                      : 'Connection unavailable'}
+              </span>
             </div>
             <h1 className="font-display text-xl sm:text-2xl font-semibold text-white mt-1">
               {roomState?.roomName ?? `Room ${roomId}`}
@@ -1231,7 +1266,9 @@ export function RoomWorkspace({ roomId, onLeaveRoom }: RoomWorkspaceProps) {
                       <div>
                         <p className="text-sm text-white font-medium">Upload local audio file</p>
                         <p className="text-xs text-zinc-400 mt-0.5">
-                          MP3, WAV, OGG, or M4A up to 24 MB. Streamed synchronously to all speakers.
+                          {ephemeralMediaSupported
+                            ? 'MP3, WAV, OGG, or M4A up to 24 MB. Streamed synchronously to all speakers.'
+                            : 'Direct file upload is disabled on free serverless hosting. Paste a direct MP3/WAV URL, YouTube link, or add a Beat Crate cut.'}
                         </p>
                       </div>
                       <input
@@ -1244,11 +1281,17 @@ export function RoomWorkspace({ roomId, onLeaveRoom }: RoomWorkspaceProps) {
                       <button
                         type="button"
                         onClick={() => fileInputRef.current?.click()}
-                        disabled={isUploading}
-                        className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-[#FF4D1C] hover:bg-[#FF6438] disabled:opacity-50 rounded-lg cursor-pointer"
+                        disabled={isUploading || !ephemeralMediaSupported}
+                        className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-[#FF4D1C] hover:bg-[#FF6438] disabled:opacity-50 rounded-lg cursor-pointer disabled:cursor-not-allowed"
                       >
                         <Upload className="w-3.5 h-3.5" />
-                        <span>{isUploading ? 'Uploading...' : 'Choose Audio File'}</span>
+                        <span>
+                          {!ephemeralMediaSupported
+                            ? 'Local Server Only'
+                            : isUploading
+                              ? 'Uploading...'
+                              : 'Choose Audio File'}
+                        </span>
                       </button>
                     </div>
                   )}
