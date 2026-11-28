@@ -14,6 +14,7 @@ import {
   cleanupExpiredState,
   getClientIp,
   handleSocketDisconnect,
+  isAllowedOrigin,
   joinRoomDevice,
   normalizeRoomCode,
   parseCookies,
@@ -24,9 +25,10 @@ import {
   verifyRoomCookie,
   wsIpConnections,
 } from './server/app';
-import { loadRoom, rooms, saveRoom } from './server/store';
+import { closeStore, getStoreKind, loadRoom, rooms, saveRoom } from './server/store';
 
 const PORT = Number(process.env.PORT || 3000);
+const isRunningBundledBuild = import.meta.url.endsWith('.mjs');
 
 function mountStaticProductionAssets() {
   const distDir = path.resolve(process.cwd(), 'dist');
@@ -39,6 +41,13 @@ function mountStaticProductionAssets() {
 }
 
 async function startServer() {
+  const storeKind = getStoreKind();
+  if (process.env.NODE_ENV === 'production' && storeKind === 'memory') {
+    console.warn(
+      '[SyncBeats] Running in production with in-memory store. Set REDIS_URL or KV_REST_API_URL + KV_REST_API_TOKEN for persistent multi-instance rooms.',
+    );
+  }
+
   const cleanupTimer = setInterval(cleanupExpiredState, 60_000);
   cleanupTimer.unref();
 
@@ -47,6 +56,15 @@ async function startServer() {
     server,
     path: '/ws',
     maxPayload: WS_MAX_PAYLOAD_BYTES,
+    verifyClient: ({ req }, done) => {
+      const origin = req.headers.origin;
+      const host = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+      if (origin && !isAllowedOrigin(origin, host)) {
+        done(false, 403, 'Origin not allowed');
+        return;
+      }
+      done(true);
+    },
   });
 
   const playbackTicker = setInterval(advancePlayingRooms, 1000);
@@ -152,6 +170,7 @@ async function startServer() {
             deviceName: msg.deviceName,
             platform: msg.platform,
             password: msg.password,
+            authToken: msg.authToken,
             cookieAuthorized,
           });
 
@@ -185,7 +204,9 @@ async function startServer() {
           sockets.add(ws);
 
           broadcastRoomState(record.state);
-          void saveRoom(record);
+          void saveRoom(record).catch((err) => {
+            console.error(`[ws] Failed saving join state for ${code}:`, err instanceof Error ? err.message : String(err));
+          });
           return;
         }
 
@@ -222,10 +243,12 @@ async function startServer() {
 
         if (outcome.mutated) {
           broadcastRoomState(record.state);
-          void saveRoom(record);
+          void saveRoom(record).catch((err) => {
+            console.error(`[ws] Failed saving action state:`, err instanceof Error ? err.message : String(err));
+          });
         }
       } catch (err) {
-        console.error('WebSocket message error:', err);
+        console.error('WebSocket message error:', err instanceof Error ? err.message : String(err));
         sendJson(ws, { type: 'room:error', message: 'Unable to process room action.' });
       }
     });
@@ -244,7 +267,7 @@ async function startServer() {
     });
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  if (process.env.NODE_ENV !== 'production' && !isRunningBundledBuild) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -256,7 +279,7 @@ async function startServer() {
   }
 
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`SyncBeats server listening on http://localhost:${PORT}`);
+    console.log(`SyncBeats server listening on http://0.0.0.0:${PORT} (store=${storeKind})`);
   });
 
   const shutdown = (signal: string) => {
@@ -274,7 +297,8 @@ async function startServer() {
       }
     }
     wss.close();
-    server.close(() => {
+    server.close(async () => {
+      await closeStore();
       process.exit(0);
     });
     setTimeout(() => process.exit(0), 5000).unref();

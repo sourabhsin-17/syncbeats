@@ -28,8 +28,9 @@ import {
   X,
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
-import { useSyncRoom } from '../hooks/useSyncRoom';
+import { getRoomAuthStorageKey, useSyncRoom } from '../hooks/useSyncRoom';
 import { getBuiltinTrackUrl } from '../lib/audioEngine';
+import { fetchApi, readApiError, resolveMediaUrl } from '../lib/config';
 import { YouTubeSyncPlayer } from './YouTubeSyncPlayer';
 import { AmbientSoundCanvas } from './AmbientSoundCanvas';
 import { MovingCoverStage } from './MovingCoverStage';
@@ -232,7 +233,7 @@ export function RoomWorkspace({ roomId, onLeaveRoom }: RoomWorkspaceProps) {
       } else if (track.mediaUrl) {
         if (!cancelled && loadedTrackIdRef.current !== track.id) {
           loadedTrackIdRef.current = track.id;
-          setAudioSrc(track.mediaUrl);
+          setAudioSrc(resolveMediaUrl(track.mediaUrl));
         }
       }
     }
@@ -529,13 +530,15 @@ export function RoomWorkspace({ roomId, onLeaveRoom }: RoomWorkspaceProps) {
     try {
       const durationSec = await readAudioDuration(file);
       const cleanTitle = file.name.replace(/\.[^/.]+$/, '').slice(0, 80) || 'Uploaded Track';
-      const resp = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/upload`, {
+      const storedRoomAuth = sessionStorage.getItem(getRoomAuthStorageKey(roomId)) || '';
+      const resp = await fetchApi(`/api/rooms/${encodeURIComponent(roomId)}/upload`, {
         method: 'POST',
         headers: {
           'Content-Type': file.type || 'audio/mpeg',
           'X-Requested-With': 'XMLHttpRequest',
           'x-device-id': deviceId,
           'x-device-token': uploadToken,
+          ...(storedRoomAuth ? { 'x-room-auth': storedRoomAuth } : {}),
           'x-track-title': encodeURIComponent(cleanTitle),
           'x-track-artist': encodeURIComponent('Shared File'),
           'x-added-by': encodeURIComponent(localDeviceName),
@@ -545,8 +548,8 @@ export function RoomWorkspace({ roomId, onLeaveRoom }: RoomWorkspaceProps) {
       });
 
       if (!resp.ok) {
-        const body = (await resp.json().catch(() => ({}))) as { error?: string };
-        throw new Error(body.error || 'Upload failed');
+        const errInfo = await readApiError(resp, 'Upload failed.');
+        throw new Error(errInfo.message);
       }
       setShowAddTrack(false);
     } catch (err) {

@@ -17,6 +17,8 @@ import {
   X,
 } from 'lucide-react';
 import { getBuiltinTrackUrl, LandingSyncDemoAudio } from '../lib/audioEngine';
+import { getRoomAuthStorageKey } from '../hooks/useSyncRoom';
+import { fetchApi, readApiError } from '../lib/config';
 import { AmbientSoundCanvas } from './AmbientSoundCanvas';
 import { SignalMonitorDeck } from './SignalMonitorDeck';
 import { SignalPatchLab } from './SignalPatchLab';
@@ -35,8 +37,13 @@ export interface CreateRoomOptions {
   controlMode: ControlMode;
 }
 
+export interface CreateRoomResult {
+  ok: boolean;
+  error?: string;
+}
+
 interface LandingPageProps {
-  onCreateRoom: (options: CreateRoomOptions) => Promise<boolean>;
+  onCreateRoom: (options: CreateRoomOptions) => Promise<CreateRoomResult>;
   onJoinRoom: (roomCode: string) => void;
   isCreating: boolean;
   joinError: string | null;
@@ -257,7 +264,7 @@ export function LandingPage({
   const fetchPublicRooms = useCallback(async () => {
     setLoadingRooms(true);
     try {
-      const resp = await fetch('/api/rooms');
+      const resp = await fetchApi('/api/rooms');
       if (resp.ok) {
         const data = (await resp.json()) as { rooms: PublicRoomSummary[] };
         setPublicRooms(data.rooms || []);
@@ -399,7 +406,13 @@ export function LandingPage({
     demoAudioRef.current?.setSynced(synced);
   };
 
+  const openCreateModal = useCallback(() => {
+    setCreateModalError(null);
+    setShowCreateModal(true);
+  }, []);
+
   const attemptJoinRoom = async (rawCode: string) => {
+    if (isJoining) return;
     const cleaned = rawCode.toUpperCase().replace(/[^A-Z0-9]/g, '');
     if (cleaned.length < 4) {
       setLocalJoinError('Enter a valid 4–10 character room code.');
@@ -409,19 +422,23 @@ export function LandingPage({
     setIsJoining(true);
     setLocalJoinError(null);
     try {
-      const resp = await fetch(`/api/rooms/${encodeURIComponent(cleaned)}`);
-      const data = (await resp.json().catch(() => ({}))) as {
-        error?: string;
+      const storedAuth = sessionStorage.getItem(getRoomAuthStorageKey(cleaned));
+      const resp = await fetchApi(`/api/rooms/${encodeURIComponent(cleaned)}`, {
+        headers: storedAuth ? { 'x-room-auth': storedAuth } : undefined,
+      });
+
+      if (!resp.ok) {
+        const errInfo = await readApiError(resp, `Room "${cleaned}" was not found.`);
+        setLocalJoinError(errInfo.message);
+        return;
+      }
+
+      const data = (await resp.json()) as {
         hasPassword?: boolean;
         authorized?: boolean;
         memberCount?: number;
         maxCapacity?: number;
       };
-
-      if (!resp.ok) {
-        setLocalJoinError(data.error || `Room "${cleaned}" was not found.`);
-        return;
-      }
 
       if (
         typeof data.memberCount === 'number' &&
@@ -441,7 +458,7 @@ export function LandingPage({
 
       onJoinRoom(cleaned);
     } catch {
-      setLocalJoinError('Unable to check room status. Try again.');
+      setLocalJoinError('Unable to reach room server. Check your connection and try again.');
     } finally {
       setIsJoining(false);
     }
@@ -454,25 +471,29 @@ export function LandingPage({
 
   const handlePasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!passwordPromptRoomId) return;
+    if (!passwordPromptRoomId || verifyingPassword) return;
     setVerifyingPassword(true);
     setPasswordError(null);
     try {
-      const resp = await fetch(`/api/rooms/${encodeURIComponent(passwordPromptRoomId)}/verify`, {
+      const resp = await fetchApi(`/api/rooms/${encodeURIComponent(passwordPromptRoomId)}/verify`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password: passwordAttempt }),
       });
       if (!resp.ok) {
-        const body = (await resp.json().catch(() => ({}))) as { error?: string };
-        setPasswordError(body.error || 'Incorrect room password.');
+        const errInfo = await readApiError(resp, 'Incorrect room password.');
+        setPasswordError(errInfo.message);
         return;
       }
+      const payload = (await resp.json().catch(() => ({}))) as { authToken?: string };
       const targetCode = passwordPromptRoomId;
+      if (typeof payload.authToken === 'string' && payload.authToken) {
+        sessionStorage.setItem(getRoomAuthStorageKey(targetCode), payload.authToken);
+      }
       setPasswordPromptRoomId(null);
       onJoinRoom(targetCode);
     } catch {
-      setPasswordError('Unable to verify password.');
+      setPasswordError('Unable to reach server to verify password.');
     } finally {
       setVerifyingPassword(false);
     }
@@ -480,20 +501,30 @@ export function LandingPage({
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isCreating) return;
     setCreateModalError(null);
+
+    const trimmedName = roomName.trim();
+    if (trimmedName.length > 48) {
+      setCreateModalError('Session name must be 48 characters or fewer.');
+      return;
+    }
+
     const parsedCap = Math.max(2, Math.min(50, Math.round(Number(maxCapacityInput) || 16)));
     setMaxCapacityInput(String(parsedCap));
-    const ok = await onCreateRoom({
-      roomName: roomName.trim(),
+
+    const result = await onCreateRoom({
+      roomName: trimmedName,
       visibility,
       password: roomPassword,
       maxCapacity: parsedCap,
       controlMode,
     });
-    if (ok) {
+    if (result.ok) {
+      setCreateModalError(null);
       setShowCreateModal(false);
     } else {
-      setCreateModalError('Could not create session. Check your connection or wait a moment.');
+      setCreateModalError(result.error || 'Could not create listening room.');
     }
   };
 
@@ -570,7 +601,7 @@ export function LandingPage({
           <div className="flex items-center shrink-0">
             <button
               type="button"
-              onClick={() => setShowCreateModal(true)}
+              onClick={openCreateModal}
               disabled={isCreating}
               className="px-4 py-2 text-sm font-bold text-white bg-[#FF4D1C] hover:bg-[#FF6438] disabled:opacity-60 rounded-lg transition-all duration-150 hover:scale-[1.02] glow-flame whitespace-nowrap shrink-0 cursor-pointer"
             >
@@ -615,7 +646,7 @@ export function LandingPage({
                   <div className="mt-8 flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
                     <button
                       type="button"
-                      onClick={() => setShowCreateModal(true)}
+                      onClick={openCreateModal}
                       disabled={isCreating}
                       className="inline-flex items-center justify-center gap-2 px-6 py-3.5 text-sm font-bold text-white bg-gradient-to-r from-[#FF4D1C] to-[#8B5CF6] hover:brightness-110 disabled:opacity-60 rounded-xl transition-all duration-150 glow-flame whitespace-nowrap shrink-0 cursor-pointer"
                     >
@@ -862,7 +893,7 @@ export function LandingPage({
               ) : (
                 <button
                   type="button"
-                  onClick={() => setShowCreateModal(true)}
+                  onClick={openCreateModal}
                   className="px-5 py-2.5 text-xs font-bold text-[#F4F1EA] glass hover:border-[#67E8F9]/50 rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   Spin Crate in a Room
@@ -964,7 +995,7 @@ export function LandingPage({
 
                       <button
                         type="button"
-                        onClick={() => setShowCreateModal(true)}
+                        onClick={openCreateModal}
                         className="px-5 py-3 rounded-xl text-xs font-bold text-[#F4F1EA] glass hover:border-[#67E8F9]/60 transition-colors cursor-pointer"
                       >
                         Drop Room with This Crate
@@ -1059,7 +1090,7 @@ export function LandingPage({
         {/* Section 4: TouchDesigner-Style Interactive Signal Patch Network */}
         <SignalPatchLab
           onJumpToDemo={jumpToDemo}
-          onStartRoom={() => setShowCreateModal(true)}
+          onStartRoom={openCreateModal}
         />
 
         {/* Section 5: Tactile Pocket Soundcheck Console (3-Phone 808 Soundcheck) */}
@@ -1218,7 +1249,7 @@ export function LandingPage({
                 <div className="w-full max-w-[300px] space-y-3.5 transform -rotate-3 hover:rotate-0 transition-transform duration-500">
                   <button
                     type="button"
-                    onClick={() => setShowCreateModal(true)}
+                    onClick={openCreateModal}
                     className="w-full p-4 rounded-2xl glass glow-cyan border-dashed border-[#67E8F9]/60 text-center cursor-pointer hover:brightness-110 transition-all"
                   >
                     <span className="font-display font-extrabold text-2xl text-[#67E8F9]">YOU</span>
@@ -1267,7 +1298,7 @@ export function LandingPage({
                     </button>
                     <button
                       type="button"
-                      onClick={() => setShowCreateModal(true)}
+                      onClick={openCreateModal}
                       className="px-4 py-2 text-xs font-bold text-white bg-[#FF4D1C] hover:bg-[#FF6438] rounded-xl transition-colors cursor-pointer"
                     >
                       New Room
@@ -1292,7 +1323,7 @@ export function LandingPage({
                     </div>
                     <button
                       type="button"
-                      onClick={() => setShowCreateModal(true)}
+                      onClick={openCreateModal}
                       className="px-5 py-2.5 text-sm font-bold text-white bg-[#FF4D1C] hover:bg-[#FF6438] rounded-xl transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       Start First Room
@@ -1451,7 +1482,10 @@ export function LandingPage({
               </h2>
               <button
                 type="button"
-                onClick={() => setShowCreateModal(false)}
+                onClick={() => {
+                  setCreateModalError(null);
+                  setShowCreateModal(false);
+                }}
                 aria-label="Close modal"
                 className="p-2 text-[#A7A3C7] hover:text-white rounded-lg cursor-pointer"
               >
@@ -1578,9 +1612,9 @@ export function LandingPage({
                 </div>
               </div>
 
-              {(createModalError || joinError) && (
+              {createModalError && (
                 <p role="alert" className="text-xs text-rose-400">
-                  {joinError || createModalError}
+                  {createModalError}
                 </p>
               )}
 

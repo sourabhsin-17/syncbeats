@@ -6,6 +6,7 @@ import type {
   RoomState,
   ServerWsMessage,
 } from '../../shared/types';
+import { fetchApi, readApiError, wsUrl } from '../lib/config';
 
 interface ClockSample {
   rtt: number;
@@ -43,6 +44,10 @@ function getSessionDeviceId(): string {
   return id;
 }
 
+export function getRoomAuthStorageKey(roomId: string): string {
+  return `syncbeats_room_auth_${roomId}`;
+}
+
 export function useSyncRoom(roomId: string) {
   const [roomState, setRoomState] = useState<RoomState | null>(null);
   const [connected, setConnected] = useState(false);
@@ -60,15 +65,11 @@ export function useSyncRoom(roomId: string) {
   const samplesRef = useRef<ClockSample[]>([]);
   const reconnectTimerRef = useRef<number | null>(null);
   const pingIntervalRef = useRef<number | null>(null);
-  const httpPollTimerRef = useRef<number | null>(null);
-  const httpPingTimerRef = useRef<number | null>(null);
-  const httpPollInFlightRef = useRef(false);
   const unmountedRef = useRef(false);
   const stopReconnectRef = useRef(false);
   const pendingPasswordRef = useRef<string | undefined>(undefined);
   const localDeviceNameRef = useRef(localDeviceName);
   const uploadTokenRef = useRef('');
-  const transportRef = useRef<'ws' | 'http'>('ws');
   const wsEverOpenedRef = useRef(false);
   const wsFailureCountRef = useRef(0);
 
@@ -102,238 +103,25 @@ export function useSyncRoom(roomId: string) {
       clearInterval(pingIntervalRef.current);
       pingIntervalRef.current = null;
     }
-    if (httpPollTimerRef.current !== null) {
-      clearInterval(httpPollTimerRef.current);
-      httpPollTimerRef.current = null;
-    }
-    if (httpPingTimerRef.current !== null) {
-      clearInterval(httpPingTimerRef.current);
-      httpPingTimerRef.current = null;
+  }, []);
+
+  const sendMessage = useCallback((msg: ClientWsMessage) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(msg));
     }
   }, []);
 
-  const pingHttpClock = useCallback(async () => {
-    if (unmountedRef.current || stopReconnectRef.current || !roomId) return;
-    const clientTime = Date.now();
-    try {
-      const resp = await fetch(
-        `/api/rooms/${encodeURIComponent(roomId)}/ping?clientTime=${clientTime}`,
-      );
-      if (!resp.ok) return;
-      const data = (await resp.json()) as { clientTime?: number; serverTime?: number };
-      if (typeof data.serverTime === 'number') {
-        recordClockSample(typeof data.clientTime === 'number' ? data.clientTime : clientTime, data.serverTime);
-      }
-    } catch {
-      // ignore transient ping errors
-    }
-  }, [recordClockSample, roomId]);
-
-  const joinViaHttp = useCallback(
-    async (passwordOverride?: string): Promise<boolean> => {
-      if (unmountedRef.current || stopReconnectRef.current || !roomId) return false;
-      try {
-        const resp = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/join`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            deviceId,
-            deviceName: localDeviceNameRef.current,
-            platform: detectPlatformLabel(),
-            password: passwordOverride ?? pendingPasswordRef.current,
-          }),
-        });
-
-        if (!resp.ok) {
-          const data = (await resp.json().catch(() => ({}))) as {
-            error?: string;
-            code?: string;
-          };
-          const code = data.code ?? null;
-          const message = data.error || 'Unable to join room.';
-          setConnected(false);
-
-          if (code === 'ROOM_KICKED') {
-            stopReconnectRef.current = true;
-            setKickedReason(message);
-            setRoomState(null);
-            uploadTokenRef.current = '';
-            setUploadToken('');
-            return false;
-          }
-          setError(message);
-          setErrorCode(code);
-          if (code === 'PASSWORD_REQUIRED') {
-            setPasswordRequired(true);
-            stopReconnectRef.current = true;
-          } else if (code === 'ROOM_NOT_FOUND' || code === 'INVALID_ROOM' || code === 'ROOM_FULL') {
-            stopReconnectRef.current = true;
-          }
-          return false;
-        }
-
-        const payload = (await resp.json()) as {
-          state: RoomState;
-          yourUploadToken?: string;
-        };
-        if (unmountedRef.current) return false;
-
-        const tok = payload.yourUploadToken || '';
-        uploadTokenRef.current = tok;
-        setUploadToken(tok);
-        setRoomState(payload.state);
-        setConnected(true);
-        setPasswordRequired(false);
-        setError(null);
-        setErrorCode(null);
-        pendingPasswordRef.current = undefined;
-        return true;
-      } catch {
-        setConnected(false);
-        setError('Unable to reach room server.');
-        return false;
-      }
-    },
-    [deviceId, roomId],
-  );
-
-  const startHttpSync = useCallback(
-    async (passwordOverride?: string) => {
-      if (unmountedRef.current || stopReconnectRef.current || !roomId) return;
-      transportRef.current = 'http';
-      clearAllTimers();
-
-      samplesRef.current = [];
-      for (let i = 0; i < 3; i += 1) {
-        await pingHttpClock();
-      }
-
-      const joined = await joinViaHttp(passwordOverride);
-      if (!joined || unmountedRef.current || stopReconnectRef.current) return;
-
-      httpPollTimerRef.current = window.setInterval(() => {
-        if (unmountedRef.current || stopReconnectRef.current || httpPollInFlightRef.current) return;
-        httpPollInFlightRef.current = true;
-        void (async () => {
-          try {
-            const resp = await fetch(
-              `/api/rooms/${encodeURIComponent(roomId)}/state?deviceId=${encodeURIComponent(deviceId)}`,
-              {
-                headers: {
-                  'x-device-id': deviceId,
-                  'x-device-token': uploadTokenRef.current,
-                },
-              },
-            );
-            if (unmountedRef.current || stopReconnectRef.current) return;
-
-            if (resp.status === 401) {
-              await joinViaHttp();
-              return;
-            }
-            if (!resp.ok) {
-              const data = (await resp.json().catch(() => ({}))) as {
-                error?: string;
-                code?: string;
-              };
-              if (data.code === 'ROOM_KICKED') {
-                stopReconnectRef.current = true;
-                clearAllTimers();
-                setKickedReason(data.error || 'You were removed from this room by the host.');
-                setRoomState(null);
-                setConnected(false);
-              } else if (data.code === 'ROOM_NOT_FOUND') {
-                stopReconnectRef.current = true;
-                clearAllTimers();
-                setErrorCode('ROOM_NOT_FOUND');
-                setError(data.error || 'Room expired or not found.');
-                setConnected(false);
-              }
-              return;
-            }
-
-            const data = (await resp.json()) as {
-              state: RoomState;
-              yourUploadToken?: string;
-            };
-            if (typeof data.yourUploadToken === 'string' && data.yourUploadToken) {
-              uploadTokenRef.current = data.yourUploadToken;
-              setUploadToken(data.yourUploadToken);
-            }
-            setRoomState(data.state);
-            setConnected(true);
-          } catch {
-            setConnected(false);
-          } finally {
-            httpPollInFlightRef.current = false;
-          }
-        })();
-      }, 1000);
-
-      httpPingTimerRef.current = window.setInterval(() => {
-        void pingHttpClock();
-      }, 8000);
-    },
-    [clearAllTimers, deviceId, joinViaHttp, pingHttpClock, roomId],
-  );
-
-  const sendMessage = useCallback(
-    (msg: ClientWsMessage) => {
-      if (transportRef.current === 'http') {
-        if (!roomId || !uploadTokenRef.current) return;
-        void (async () => {
-          try {
-            const resp = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/action`, {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'x-device-id': deviceId,
-                'x-device-token': uploadTokenRef.current,
-              },
-              keepalive: msg.type === 'room:leave',
-              body: JSON.stringify(msg),
-            });
-            if (unmountedRef.current) return;
-            const data = (await resp.json().catch(() => ({}))) as {
-              state?: RoomState;
-              error?: string;
-              code?: string;
-            };
-            if (!resp.ok) {
-              if (data.error && msg.type !== 'device:telemetry') {
-                setError(data.error);
-                setErrorCode(data.code ?? null);
-              }
-              return;
-            }
-            if (data.state) {
-              setRoomState(data.state);
-            }
-          } catch {
-            // Ignore background network hiccups on telemetry
-          }
-        })();
-        return;
-      }
-
-      const ws = wsRef.current;
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify(msg));
-      }
-    },
-    [deviceId, roomId],
-  );
-
   const connect = useCallback(() => {
     if (unmountedRef.current || stopReconnectRef.current || !roomId) return;
-    if (transportRef.current === 'http') {
-      void startHttpSync();
-      return;
+
+    const prevWs = wsRef.current;
+    if (prevWs && (prevWs.readyState === WebSocket.OPEN || prevWs.readyState === WebSocket.CONNECTING)) {
+      prevWs.close();
     }
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}/ws`;
-    const ws = new WebSocket(wsUrl);
+    const socketEndpoint = wsUrl();
+    const ws = new WebSocket(socketEndpoint);
     wsRef.current = ws;
 
     ws.onopen = () => {
@@ -354,6 +142,8 @@ export function useSyncRoom(roomId: string) {
         }, i * 80);
       }
 
+      const storedAuthToken = sessionStorage.getItem(getRoomAuthStorageKey(roomId)) || undefined;
+
       ws.send(
         JSON.stringify({
           type: 'room:join',
@@ -362,6 +152,7 @@ export function useSyncRoom(roomId: string) {
           deviceName: localDeviceNameRef.current,
           platform: detectPlatformLabel(),
           password: pendingPasswordRef.current,
+          authToken: storedAuthToken,
         } satisfies ClientWsMessage),
       );
 
@@ -403,6 +194,7 @@ export function useSyncRoom(roomId: string) {
 
       if (msg.type === 'room:kicked') {
         stopReconnectRef.current = true;
+        sessionStorage.removeItem(getRoomAuthStorageKey(roomId));
         setKickedReason(msg.reason);
         setRoomState(null);
         uploadTokenRef.current = '';
@@ -415,6 +207,7 @@ export function useSyncRoom(roomId: string) {
         setError(msg.message);
         setErrorCode(msg.code ?? null);
         if (msg.code === 'PASSWORD_REQUIRED') {
+          sessionStorage.removeItem(getRoomAuthStorageKey(roomId));
           setPasswordRequired(true);
           stopReconnectRef.current = true;
         }
@@ -437,7 +230,7 @@ export function useSyncRoom(roomId: string) {
         void (async () => {
           let websocketSupported = true;
           try {
-            const resp = await fetch('/api/health');
+            const resp = await fetchApi('/api/health');
             if (resp.ok) {
               const health = (await resp.json()) as { websocketSupported?: boolean };
               if (health.websocketSupported === false) {
@@ -445,16 +238,28 @@ export function useSyncRoom(roomId: string) {
               }
             }
           } catch {
-            // ignore
+            // Backend unreachable right now; retry cleanly below
           }
           if (unmountedRef.current || stopReconnectRef.current) return;
-          if (!websocketSupported || wsFailureCountRef.current >= 2) {
-            void startHttpSync();
+
+          if (!websocketSupported) {
+            stopReconnectRef.current = true;
+            setErrorCode('WS_UNAVAILABLE');
+            setError(
+              'Real-time WebSocket server is unavailable on serverless hosting. Configure VITE_API_BASE_URL to your persistent Node/WebSocket backend.',
+            );
             return;
           }
+
+          if (wsFailureCountRef.current >= 3) {
+            setErrorCode('WS_DISCONNECTED');
+            setError('Unable to reach real-time sync server. Retrying connection...');
+          }
+
+          const backoffMs = Math.min(4000, 900 * wsFailureCountRef.current);
           reconnectTimerRef.current = window.setTimeout(() => {
             connect();
-          }, 800);
+          }, backoffMs);
         })();
         return;
       }
@@ -463,14 +268,13 @@ export function useSyncRoom(roomId: string) {
         connect();
       }, 1500);
     };
-  }, [deviceId, recordClockSample, roomId, startHttpSync]);
+  }, [deviceId, recordClockSample, roomId]);
 
   useEffect(() => {
     unmountedRef.current = false;
     stopReconnectRef.current = false;
     wsEverOpenedRef.current = false;
     wsFailureCountRef.current = 0;
-    transportRef.current = 'ws';
     connect();
     return () => {
       unmountedRef.current = true;
@@ -482,23 +286,26 @@ export function useSyncRoom(roomId: string) {
   const submitRoomPassword = useCallback(
     async (password: string): Promise<string | null> => {
       try {
-        const resp = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/verify`, {
+        const resp = await fetchApi(`/api/rooms/${encodeURIComponent(roomId)}/verify`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ password }),
         });
         if (!resp.ok) {
-          const data = (await resp.json().catch(() => ({}))) as { error?: string };
-          return data.error || 'Incorrect password.';
+          const errInfo = await readApiError(resp, 'Incorrect room password.');
+          return errInfo.message;
+        }
+        const data = (await resp.json().catch(() => ({}))) as { authToken?: string };
+        if (typeof data.authToken === 'string' && data.authToken) {
+          sessionStorage.setItem(getRoomAuthStorageKey(roomId), data.authToken);
         }
         pendingPasswordRef.current = password;
         setPasswordRequired(false);
         setError(null);
+        setErrorCode(null);
         stopReconnectRef.current = false;
 
-        if (transportRef.current === 'http') {
-          await startHttpSync(password);
-        } else if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
           sendMessage({
             type: 'room:join',
             roomId,
@@ -506,16 +313,17 @@ export function useSyncRoom(roomId: string) {
             deviceName: localDeviceName,
             platform: detectPlatformLabel(),
             password,
+            authToken: data.authToken,
           });
         } else {
           connect();
         }
         return null;
       } catch {
-        return 'Unable to verify room password.';
+        return 'Unable to reach room server to verify password.';
       }
     },
-    [connect, deviceId, localDeviceName, roomId, sendMessage, startHttpSync],
+    [connect, deviceId, localDeviceName, roomId, sendMessage],
   );
 
   const leaveRoomExplicitly = useCallback(() => {

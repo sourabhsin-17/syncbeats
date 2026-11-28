@@ -1,13 +1,25 @@
 import { useEffect, useState } from 'react';
-import { LandingPage, type CreateRoomOptions } from './components/LandingPage';
+import { LandingPage, type CreateRoomOptions, type CreateRoomResult } from './components/LandingPage';
 import { RoomWorkspace } from './components/RoomWorkspace';
+import { getRoomAuthStorageKey } from './hooks/useSyncRoom';
+import { fetchApi, readApiError } from './lib/config';
 
-function getRoomCodeFromUrl(): string | null {
-  const params = new URLSearchParams(window.location.search);
-  const raw = params.get('room');
+function sanitizeRoomCode(raw: string | null | undefined): string | null {
   if (!raw) return null;
   const cleaned = raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
   return cleaned.length >= 4 ? cleaned : null;
+}
+
+function getRoomCodeFromUrl(): string | null {
+  const params = new URLSearchParams(window.location.search);
+  const fromQuery = sanitizeRoomCode(params.get('room'));
+  if (fromQuery) return fromQuery;
+
+  const pathMatch = /^\/(?:room|r)\/([A-Za-z0-9]{4,10})\/?$/i.exec(window.location.pathname);
+  if (pathMatch?.[1]) {
+    return sanitizeRoomCode(pathMatch[1]);
+  }
+  return null;
 }
 
 export default function App() {
@@ -25,30 +37,45 @@ export default function App() {
 
   const navigateToRoom = (roomCode: string) => {
     const url = new URL(window.location.href);
+    url.pathname = '/';
     url.searchParams.set('room', roomCode);
     window.history.pushState({}, '', url.toString());
     setActiveRoomId(roomCode);
   };
 
-  const handleCreateRoom = async (options: CreateRoomOptions): Promise<boolean> => {
+  const handleCreateRoom = async (options: CreateRoomOptions): Promise<CreateRoomResult> => {
+    if (isCreating) {
+      return { ok: false, error: 'Room creation already in progress.' };
+    }
     setIsCreating(true);
     setJoinError(null);
     try {
-      const resp = await fetch('/api/rooms', {
+      const resp = await fetchApi('/api/rooms', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(options),
       });
       if (!resp.ok) {
-        const body = (await resp.json().catch(() => ({}))) as { error?: string };
-        throw new Error(body.error || 'Could not create listening room.');
+        const errInfo = await readApiError(resp, 'Could not create listening room.');
+        return { ok: false, error: errInfo.message };
       }
-      const data = (await resp.json()) as { roomId: string };
+      const data = (await resp.json()) as { roomId: string; authToken?: string };
+      if (!data?.roomId) {
+        return { ok: false, error: 'Server returned an invalid room response.' };
+      }
+      if (typeof data.authToken === 'string' && data.authToken) {
+        sessionStorage.setItem(getRoomAuthStorageKey(data.roomId), data.authToken);
+      }
       navigateToRoom(data.roomId);
-      return true;
+      return { ok: true };
     } catch (err) {
-      setJoinError(err instanceof Error ? err.message : 'Unable to reach room server.');
-      return false;
+      return {
+        ok: false,
+        error:
+          err instanceof Error && err.message
+            ? `Unable to reach room server (${err.message}).`
+            : 'Unable to reach room server. Check your network connection and backend URL.',
+      };
     } finally {
       setIsCreating(false);
     }
@@ -56,8 +83,8 @@ export default function App() {
 
   const handleJoinRoom = (roomCode: string) => {
     setJoinError(null);
-    const cleaned = roomCode.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
-    if (cleaned.length < 4) {
+    const cleaned = sanitizeRoomCode(roomCode);
+    if (!cleaned) {
       setJoinError('Room code must be at least 4 characters.');
       return;
     }
@@ -66,6 +93,7 @@ export default function App() {
 
   const handleLeaveRoom = () => {
     const url = new URL(window.location.href);
+    url.pathname = '/';
     url.searchParams.delete('room');
     window.history.pushState({}, '', url.toString());
     setActiveRoomId(null);

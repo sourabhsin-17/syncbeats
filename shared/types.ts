@@ -99,6 +99,7 @@ export type ClientWsMessage =
       deviceName: string;
       platform: string;
       password?: string;
+      authToken?: string;
     }
   | { type: 'room:leave' }
   | { type: 'playback:play'; positionSec?: number }

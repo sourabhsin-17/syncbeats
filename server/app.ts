@@ -18,6 +18,7 @@ import type {
 import {
   cleanupUnusedRoomMedia,
   deleteRoom,
+  getStoreKind,
   isSharedStoreConfigured,
   listAllRooms,
   loadRoom,
@@ -29,7 +30,6 @@ import {
 
 export const SCHEDULE_LEAD_MS = 260;
 export const DISCONNECT_GRACE_MS = 15_000;
-export const HTTP_IDLE_REMOVE_MS = 35_000;
 export const EMPTY_ROOM_TTL_MS = 30 * 60_000;
 export const MEDIA_TTL_MS = 2 * 60 * 60_000;
 export const MAX_MEDIA_BYTES = 150 * 1024 * 1024;
@@ -54,7 +54,6 @@ export const roomSockets = new Map<string, Set<WebSocket>>();
 export const socketMeta = new WeakMap<WebSocket, ConnectedSocket>();
 export const wsIpConnections = new Map<string, number>();
 const ipRateLimits = new Map<string, number[]>();
-const httpRateLimits = new Map<string, number[]>();
 
 const BUILTIN_CATALOG: Record<
   BuiltinBeatKey,
@@ -147,13 +146,18 @@ export function normalizeRoomCode(raw: string): string {
   return raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10);
 }
 
-function generateRoomCode(): string {
+async function generateUniqueRoomCode(): Promise<string> {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let code = '';
-  for (let i = 0; i < 6; i += 1) {
-    code += alphabet[crypto.randomInt(0, alphabet.length)];
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    let code = '';
+    for (let i = 0; i < 6; i += 1) {
+      code += alphabet[crypto.randomInt(0, alphabet.length)];
+    }
+    if (rooms.has(code)) continue;
+    const existing = await loadRoom(code);
+    if (!existing) return code;
   }
-  return rooms.has(code) ? generateRoomCode() : code;
+  throw new Error('Unable to allocate a unique room code. Please try again.');
 }
 
 function hashPassword(password: string): { salt: string; hash: string } {
@@ -180,6 +184,7 @@ function signRoomCookie(roomId: string, deviceId = '*'): string {
 }
 
 export function verifyRoomCookie(token: string, roomId: string): boolean {
+  if (!token || !roomId) return false;
   const dotIdx = token.lastIndexOf('.');
   if (dotIdx <= 0) return false;
   const payload = token.slice(0, dotIdx);
@@ -275,20 +280,49 @@ function getRoomCookieOptions(req: express.Request): express.CookieOptions {
   };
 }
 
-function isSameOriginRequest(req: express.Request): boolean {
-  if (req.header('x-requested-with')) return true;
-  const origin = req.header('origin');
-  const expectedHost = String(req.header('x-forwarded-host') || req.header('host') || '')
-    .split(',')[0]
-    .trim()
-    .toLowerCase();
+function getConfiguredOrigins(): string[] {
+  const raw = [
+    process.env.ALLOWED_ORIGINS || '',
+    process.env.FRONTEND_URL || '',
+    process.env.APP_URL || '',
+  ]
+    .join(',')
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, '').toLowerCase())
+    .filter(Boolean);
+  return Array.from(new Set(raw));
+}
+
+export function isAllowedOrigin(origin: string | undefined, expectedHostHeader?: string): boolean {
   if (!origin) return true;
+  let parsed: URL;
   try {
-    const parsedOrigin = new URL(origin);
-    return Boolean(expectedHost) && parsedOrigin.host.toLowerCase() === expectedHost;
+    parsed = new URL(origin);
   } catch {
     return false;
   }
+
+  const normalizedOrigin = parsed.origin.toLowerCase();
+  const originHost = parsed.host.toLowerCase();
+  const expectedHost = String(expectedHostHeader || '').split(',')[0].trim().toLowerCase();
+
+  if (expectedHost && originHost === expectedHost) {
+    return true;
+  }
+
+  const configured = getConfiguredOrigins();
+  if (configured.includes(normalizedOrigin)) {
+    return true;
+  }
+
+  if (
+    process.env.NODE_ENV !== 'production' &&
+    (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '::1')
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
 export function isRateLimited(bucket: number[], limit: number, windowMs: number, now = Date.now()): boolean {
@@ -311,44 +345,37 @@ export function getClientIp(req: http.IncomingMessage & { ip?: string }): string
   return req.socket?.remoteAddress || 'unknown';
 }
 
-function checkRateLimitMap(
-  map: Map<string, number[]>,
-  key: string,
-  limit: number,
-  windowMs: number,
-): boolean {
-  let list = map.get(key);
+function checkIpRateLimit(ip: string, key: string, limit: number, windowMs: number): boolean {
+  const composite = `${key}:${ip}`;
+  let list = ipRateLimits.get(composite);
   if (!list) {
     list = [];
-    map.set(key, list);
+    ipRateLimits.set(composite, list);
   }
   return isRateLimited(list, limit, windowMs);
 }
 
 function createRoomRecord(options: {
-  roomId?: string;
-  roomName?: string;
-  visibility?: RoomVisibility;
-  password?: string;
-  maxCapacity?: number;
-  controlMode?: ControlMode;
+  roomId: string;
+  roomName: string;
+  visibility: RoomVisibility;
+  password: string;
+  maxCapacity: number;
+  controlMode: ControlMode;
 }): InternalRoomRecord {
   const now = Date.now();
-  const roomId = options.roomId ? normalizeRoomCode(options.roomId) : generateRoomCode();
-  const cleanName = (options.roomName || '').trim().slice(0, 48) || `Room ${roomId}`;
-  const visibility: RoomVisibility = options.visibility === 'private' ? 'private' : 'public';
-  const controlMode: ControlMode = options.controlMode === 'host_only' ? 'host_only' : 'collaborative';
-  const maxCapacity = Math.max(2, Math.min(50, Number(options.maxCapacity) || 16));
-  const cleanPassword = (options.password || '').trim();
+  const roomId = normalizeRoomCode(options.roomId);
+  const cleanName = options.roomName.trim().slice(0, 48) || `Room ${roomId}`;
+  const cleanPassword = options.password.trim();
   const hashed = cleanPassword.length > 0 ? hashPassword(cleanPassword) : null;
 
   const state: RoomState = {
     roomId,
     roomName: cleanName,
-    visibility,
+    visibility: options.visibility,
     hasPassword: Boolean(hashed),
-    maxCapacity,
-    controlMode,
+    maxCapacity: options.maxCapacity,
+    controlMode: options.controlMode,
     hostDeviceId: '',
     queue: createDefaultQueue(),
     currentTrackIndex: 0,
@@ -832,7 +859,9 @@ export function finalizeDeviceRemoval(record: InternalRoomRecord, deviceId: stri
 
   room.updatedAt = Date.now();
   broadcastRoomState(room);
-  void saveRoom(record);
+  void saveRoom(record).catch((err) => {
+    console.error(`[store] Failed persisting room ${room.roomId}:`, err instanceof Error ? err.message : String(err));
+  });
 }
 
 export function handleSocketDisconnect(ws: WebSocket, explicitLeave: boolean) {
@@ -876,7 +905,9 @@ export function handleSocketDisconnect(ws: WebSocket, explicitLeave: boolean) {
     device.lastSeenAt = Date.now();
     room.updatedAt = Date.now();
     broadcastRoomState(room);
-    void saveRoom(record);
+    void saveRoom(record).catch((err) => {
+      console.error(`[store] Failed persisting disconnect for ${roomId}:`, err instanceof Error ? err.message : String(err));
+    });
 
     const existingTimer = record.disconnectTimers.get(deviceId);
     if (existingTimer) clearTimeout(existingTimer);
@@ -923,7 +954,9 @@ export function advancePlayingRooms() {
   for (const record of rooms.values()) {
     if (syncAdvanceRoomPlayback(record, now)) {
       broadcastRoomState(record.state);
-      void saveRoom(record);
+      void saveRoom(record).catch((err) => {
+        console.error(`[store] Playback advance persist error:`, err instanceof Error ? err.message : String(err));
+      });
     }
   }
 }
@@ -948,14 +981,6 @@ export function cleanupExpiredState() {
       ipRateLimits.set(key, fresh);
     }
   }
-  for (const [key, timestamps] of httpRateLimits.entries()) {
-    const fresh = timestamps.filter((ts) => now - ts < 60_000);
-    if (fresh.length === 0) {
-      httpRateLimits.delete(key);
-    } else {
-      httpRateLimits.set(key, fresh);
-    }
-  }
 }
 
 export function joinRoomDevice(
@@ -965,6 +990,7 @@ export function joinRoomDevice(
     deviceName?: string;
     platform?: string;
     password?: string;
+    authToken?: string;
     cookieAuthorized: boolean;
   },
 ): { error?: { code: string; message: string; status: number }; deviceId?: string } {
@@ -982,10 +1008,11 @@ export function joinRoomDevice(
   }
 
   if (record.state.hasPassword && record.passwordSalt && record.passwordHash) {
+    const tokenOk = typeof options.authToken === 'string' && verifyRoomCookie(options.authToken, code);
     const passwordOk =
       typeof options.password === 'string' &&
       verifyPassword(options.password, record.passwordSalt, record.passwordHash);
-    if (!options.cookieAuthorized && !passwordOk) {
+    if (!options.cookieAuthorized && !tokenOk && !passwordOk) {
       return {
         error: {
           code: 'PASSWORD_REQUIRED',
@@ -1343,7 +1370,7 @@ export async function processRoomAction(
         }
       }
       finalizeDeviceRemoval(record, target.id, 'was removed by the host');
-      return { mutated: false }; // finalizeDeviceRemoval already broadcasts & saves
+      return { mutated: false };
     }
     case 'room:settings': {
       if (!isHost) {
@@ -1374,357 +1401,305 @@ export async function processRoomAction(
   }
 }
 
+interface RequestWithId extends express.Request {
+  requestId?: string;
+}
+
 export const app = express();
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
-app.use((_req, res, next) => {
+
+app.use((req: RequestWithId, res, next) => {
+  const incomingId = req.header('x-request-id');
+  const requestId =
+    incomingId && /^[A-Za-z0-9_-]{8,64}$/.test(incomingId) ? incomingId : crypto.randomUUID();
+  req.requestId = requestId;
+  res.setHeader('X-Request-Id', requestId);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+
+  const origin = req.header('origin');
+  const host = String(req.header('x-forwarded-host') || req.header('host') || '');
+  const originAllowed = !origin || isAllowedOrigin(origin, host);
+
+  if (origin && originAllowed) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, X-Requested-With, X-Request-Id, X-Device-Id, X-Device-Token, X-Track-Title, X-Track-Artist, X-Added-By, X-Track-Duration, X-Room-Auth',
+    );
+    res.setHeader('Access-Control-Expose-Headers', 'X-Request-Id');
+  }
+
+  if (!originAllowed && (req.method === 'OPTIONS' || req.method !== 'GET' && req.method !== 'HEAD')) {
+    res.status(403).json({ error: 'Origin not allowed by CORS policy.', code: 'CORS_FORBIDDEN', requestId });
+    return;
+  }
+
+  if (req.method === 'OPTIONS') {
+    res.status(204).end();
+    return;
+  }
+
   next();
 });
+
 app.use(express.json({ limit: '256kb' }));
 
 app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     activeRooms: rooms.size,
-    websocketSupported: !process.env.VERCEL,
+    storeKind: getStoreKind(),
     sharedStore: isSharedStoreConfigured(),
+    websocketSupported: !process.env.VERCEL,
   });
 });
 
-// Public room directory (never exposes private rooms or secrets)
-app.get('/api/rooms', async (_req, res) => {
-  const allRecords = await listAllRooms();
-  const list: PublicRoomSummary[] = [];
-  for (const record of allRecords) {
+app.get('/api/rooms', async (req: RequestWithId, res, next) => {
+  try {
+    const allRecords = await listAllRooms();
+    const list: PublicRoomSummary[] = [];
+    for (const record of allRecords) {
+      const r = record.state;
+      if (r.visibility !== 'public') continue;
+      const activeTrack = r.queue[r.currentTrackIndex];
+      list.push({
+        roomId: r.roomId,
+        roomName: r.roomName,
+        visibility: r.visibility,
+        hasPassword: r.hasPassword,
+        memberCount: r.devices.filter((d) => d.online).length,
+        maxCapacity: r.maxCapacity,
+        isPlaying: r.isPlaying,
+        currentTrackTitle: activeTrack?.title ?? 'No Track',
+        controlMode: r.controlMode,
+      });
+    }
+    list.sort((a, b) => b.memberCount - a.memberCount);
+    res.json({ rooms: list.slice(0, 24) });
+  } catch (err) {
+    console.error(`[req:${req.requestId}] Failed listing rooms:`, err instanceof Error ? err.message : String(err));
+    next(Object.assign(new Error('Room directory temporarily unavailable.'), { status: 503, code: 'STORE_UNAVAILABLE' }));
+  }
+});
+
+app.post('/api/rooms', async (req: RequestWithId, res, next) => {
+  const requestId = req.requestId || crypto.randomUUID();
+  try {
+    const clientIp = getClientIp(req);
+    if (checkIpRateLimit(clientIp, 'create_room', 12, 60_000)) {
+      res.status(429).json({
+        error: 'Too many rooms created. Please wait a minute.',
+        code: 'RATE_LIMITED',
+        requestId,
+      });
+      return;
+    }
+
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      res.status(400).json({
+        error: 'Invalid room creation payload.',
+        code: 'INVALID_PAYLOAD',
+        requestId,
+      });
+      return;
+    }
+
+    const body = req.body as {
+      roomName?: unknown;
+      visibility?: unknown;
+      password?: unknown;
+      maxCapacity?: unknown;
+      controlMode?: unknown;
+    };
+
+    if (body.roomName !== undefined && typeof body.roomName !== 'string') {
+      res.status(400).json({ error: 'Session name must be text.', code: 'INVALID_ROOM_NAME', requestId });
+      return;
+    }
+    if (body.visibility !== undefined && body.visibility !== 'public' && body.visibility !== 'private') {
+      res.status(400).json({ error: 'Room visibility must be public or private.', code: 'INVALID_VISIBILITY', requestId });
+      return;
+    }
+    if (
+      body.controlMode !== undefined &&
+      body.controlMode !== 'collaborative' &&
+      body.controlMode !== 'host_only'
+    ) {
+      res.status(400).json({ error: 'Invalid control mode.', code: 'INVALID_CONTROL_MODE', requestId });
+      return;
+    }
+    if (body.password !== undefined && typeof body.password !== 'string') {
+      res.status(400).json({ error: 'Room password must be text.', code: 'INVALID_PASSWORD', requestId });
+      return;
+    }
+
+    let maxCapacity = 16;
+    if (body.maxCapacity !== undefined) {
+      const parsedCap = Number(body.maxCapacity);
+      if (!Number.isFinite(parsedCap) || parsedCap < 2 || parsedCap > 50) {
+        res.status(400).json({
+          error: 'Max speakers must be a number between 2 and 50.',
+          code: 'INVALID_CAPACITY',
+          requestId,
+        });
+        return;
+      }
+      maxCapacity = Math.round(parsedCap);
+    }
+
+    if (rooms.size >= 500) {
+      res.status(503).json({
+        error: 'Server is at active room capacity. Try again shortly.',
+        code: 'SERVER_CAPACITY',
+        requestId,
+      });
+      return;
+    }
+
+    const roomId = await generateUniqueRoomCode();
+    const record = createRoomRecord({
+      roomId,
+      roomName: (body.roomName as string | undefined) ?? '',
+      visibility: (body.visibility as RoomVisibility | undefined) ?? 'public',
+      password: ((body.password as string | undefined) ?? '').slice(0, 64),
+      maxCapacity,
+      controlMode: (body.controlMode as ControlMode | undefined) ?? 'collaborative',
+    });
+
+    await saveRoom(record);
+
+    let authToken: string | undefined;
+    if (record.state.hasPassword) {
+      authToken = signRoomCookie(record.state.roomId);
+      res.cookie(`sb_auth_${record.state.roomId}`, authToken, getRoomCookieOptions(req));
+    }
+
+    res.status(201).json({
+      roomId: record.state.roomId,
+      roomName: record.state.roomName,
+      visibility: record.state.visibility,
+      hasPassword: record.state.hasPassword,
+      maxCapacity: record.state.maxCapacity,
+      controlMode: record.state.controlMode,
+      ...(authToken ? { authToken } : {}),
+    });
+  } catch (err) {
+    console.error(`[req:${requestId}] Room creation failed:`, err instanceof Error ? err.message : String(err));
+    next(
+      Object.assign(
+        new Error('Unable to save room state right now. Please try again shortly.'),
+        { status: 503, code: 'STORE_UNAVAILABLE' },
+      ),
+    );
+  }
+});
+
+app.get('/api/rooms/:roomId', async (req: RequestWithId, res, next) => {
+  const requestId = req.requestId || crypto.randomUUID();
+  try {
+    const code = normalizeRoomCode(req.params.roomId);
+    if (code.length < 4) {
+      res.status(400).json({
+        error: 'Room code must be 4–10 alphanumeric characters.',
+        code: 'INVALID_ROOM',
+        requestId,
+      });
+      return;
+    }
+    const record = await loadRoom(code);
+    if (!record) {
+      res.status(404).json({
+        error: `Room "${code}" was not found or has expired.`,
+        code: 'ROOM_NOT_FOUND',
+        roomId: code,
+        requestId,
+      });
+      return;
+    }
     const r = record.state;
-    if (r.visibility !== 'public') continue;
-    const activeTrack = r.queue[r.currentTrackIndex];
-    list.push({
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieToken = cookies[`sb_auth_${code}`];
+    const headerToken = String(req.header('x-room-auth') || '');
+    const authorized =
+      !r.hasPassword ||
+      (cookieToken ? verifyRoomCookie(cookieToken, code) : false) ||
+      (headerToken ? verifyRoomCookie(headerToken, code) : false);
+
+    res.json({
       roomId: r.roomId,
       roomName: r.roomName,
       visibility: r.visibility,
       hasPassword: r.hasPassword,
+      authorized,
       memberCount: r.devices.filter((d) => d.online).length,
       maxCapacity: r.maxCapacity,
       isPlaying: r.isPlaying,
-      currentTrackTitle: activeTrack?.title ?? 'No Track',
       controlMode: r.controlMode,
     });
+  } catch (err) {
+    console.error(`[req:${requestId}] Failed reading room:`, err instanceof Error ? err.message : String(err));
+    next(Object.assign(new Error('Unable to look up room right now.'), { status: 503, code: 'STORE_UNAVAILABLE' }));
   }
-  list.sort((a, b) => b.memberCount - a.memberCount);
-  res.json({ rooms: list.slice(0, 24) });
 });
 
-app.post('/api/rooms', async (req, res) => {
-  const clientIp = getClientIp(req);
-  if (checkRateLimitMap(ipRateLimits, `create_room:${clientIp}`, 12, 60_000)) {
-    res.status(429).json({ error: 'Too many rooms created. Please wait a minute.' });
-    return;
-  }
-
-  const body = (req.body ?? {}) as {
-    roomName?: unknown;
-    visibility?: unknown;
-    password?: unknown;
-    maxCapacity?: unknown;
-    controlMode?: unknown;
-  };
-
-  const roomName = typeof body.roomName === 'string' ? body.roomName : '';
-  const visibility: RoomVisibility = body.visibility === 'private' ? 'private' : 'public';
-  const password = typeof body.password === 'string' ? body.password.slice(0, 64) : '';
-  const maxCapacity = Number(body.maxCapacity);
-  const controlMode: ControlMode = body.controlMode === 'host_only' ? 'host_only' : 'collaborative';
-
-  if (rooms.size >= 500) {
-    res.status(503).json({ error: 'Server is at active room capacity. Try again shortly.' });
-    return;
-  }
-
-  const record = createRoomRecord({
-    roomName,
-    visibility,
-    password,
-    maxCapacity: Number.isFinite(maxCapacity) ? maxCapacity : 16,
-    controlMode,
-  });
-  await saveRoom(record);
-
-  if (record.state.hasPassword) {
-    const cookieVal = signRoomCookie(record.state.roomId);
-    res.cookie(`sb_auth_${record.state.roomId}`, cookieVal, getRoomCookieOptions(req));
-  }
-
-  res.status(201).json({
-    roomId: record.state.roomId,
-    roomName: record.state.roomName,
-    visibility: record.state.visibility,
-    hasPassword: record.state.hasPassword,
-    maxCapacity: record.state.maxCapacity,
-    controlMode: record.state.controlMode,
-  });
-});
-
-app.get('/api/rooms/:roomId', async (req, res) => {
-  const code = normalizeRoomCode(req.params.roomId);
-  if (code.length < 4) {
-    res.status(400).json({ error: 'Room code must be 4–10 alphanumeric characters.' });
-    return;
-  }
-  const record = await loadRoom(code);
-  if (!record) {
-    res.status(404).json({ error: `Room "${code}" was not found or has expired.`, roomId: code });
-    return;
-  }
-  const r = record.state;
-  const cookies = parseCookies(req.headers.cookie);
-  const authToken = cookies[`sb_auth_${code}`];
-  const authorized = !r.hasPassword || (authToken ? verifyRoomCookie(authToken, code) : false);
-
-  res.json({
-    roomId: r.roomId,
-    roomName: r.roomName,
-    visibility: r.visibility,
-    hasPassword: r.hasPassword,
-    authorized,
-    memberCount: r.devices.filter((d) => d.online).length,
-    maxCapacity: r.maxCapacity,
-    isPlaying: r.isPlaying,
-    controlMode: r.controlMode,
-  });
-});
-
-app.post('/api/rooms/:roomId/verify', async (req, res) => {
-  const clientIp = getClientIp(req);
-  if (checkRateLimitMap(ipRateLimits, `verify_room:${clientIp}`, 12, 60_000)) {
-    res.status(429).json({ error: 'Too many password attempts. Please wait a minute.' });
-    return;
-  }
-
-  const code = normalizeRoomCode(req.params.roomId);
-  const record = await loadRoom(code);
-  if (!record) {
-    res.status(404).json({ error: `Room "${code}" was not found or has expired.` });
-    return;
-  }
-
-  if (record.state.devices.length >= record.state.maxCapacity) {
-    res.status(403).json({
-      error: `Room "${code}" is at full capacity (${record.state.maxCapacity} speakers).`,
-    });
-    return;
-  }
-
-  if (record.state.hasPassword && record.passwordSalt && record.passwordHash) {
-    const provided = typeof req.body?.password === 'string' ? req.body.password : '';
-    if (!verifyPassword(provided, record.passwordSalt, record.passwordHash)) {
-      res.status(401).json({ error: 'Incorrect room password.' });
+app.post('/api/rooms/:roomId/verify', async (req: RequestWithId, res, next) => {
+  const requestId = req.requestId || crypto.randomUUID();
+  try {
+    const clientIp = getClientIp(req);
+    if (checkIpRateLimit(clientIp, 'verify_room', 12, 60_000)) {
+      res.status(429).json({
+        error: 'Too many password attempts. Please wait a minute.',
+        code: 'RATE_LIMITED',
+        requestId,
+      });
       return;
     }
-  }
 
-  const cookieVal = signRoomCookie(code);
-  res.cookie(`sb_auth_${code}`, cookieVal, getRoomCookieOptions(req));
-
-  res.json({ authorized: true, roomId: code });
-});
-
-// HTTP Clock Calibration & Sync Fallback Endpoints (for Serverless / non-WebSocket environments)
-app.get('/api/rooms/:roomId/ping', (req, res) => {
-  const clientTime = Number(req.query.clientTime) || Date.now();
-  res.json({ clientTime, serverTime: Date.now() });
-});
-
-app.post('/api/rooms/:roomId/join', async (req, res) => {
-  const code = normalizeRoomCode(req.params.roomId);
-  if (code.length < 4) {
-    res.status(400).json({ code: 'INVALID_ROOM', error: 'Room code must be 4–10 alphanumeric characters.' });
-    return;
-  }
-
-  const record = await loadRoom(code);
-  if (!record) {
-    res.status(404).json({
-      code: 'ROOM_NOT_FOUND',
-      error: `Room "${code}" does not exist or has expired.`,
-    });
-    return;
-  }
-
-  const body = (req.body ?? {}) as {
-    deviceId?: string;
-    deviceName?: string;
-    platform?: string;
-    password?: string;
-  };
-
-  const cookies = parseCookies(req.headers.cookie);
-  const cookieVal = cookies[`sb_auth_${code}`];
-  const cookieAuthorized = cookieVal ? verifyRoomCookie(cookieVal, code) : false;
-
-  const result = joinRoomDevice(record, {
-    deviceId: body.deviceId,
-    deviceName: body.deviceName,
-    platform: body.platform,
-    password: body.password,
-    cookieAuthorized,
-  });
-
-  if (result.error || !result.deviceId) {
-    res.status(result.error?.status ?? 400).json({
-      code: result.error?.code ?? 'JOIN_ERROR',
-      error: result.error?.message ?? 'Unable to join room.',
-    });
-    return;
-  }
-
-  if (record.state.hasPassword) {
-    res.cookie(`sb_auth_${code}`, signRoomCookie(code), getRoomCookieOptions(req));
-  }
-
-  syncAdvanceRoomPlayback(record, Date.now());
-  broadcastRoomState(record.state);
-  await saveRoom(record);
-
-  res.json({
-    state: record.state,
-    yourDeviceId: result.deviceId,
-    yourUploadToken: signDeviceUploadToken(code, result.deviceId),
-  });
-});
-
-app.get('/api/rooms/:roomId/state', async (req, res) => {
-  const code = normalizeRoomCode(req.params.roomId);
-  const record = await loadRoom(code);
-  if (!record) {
-    res.status(404).json({
-      code: 'ROOM_NOT_FOUND',
-      error: `Room "${code}" does not exist or has expired.`,
-    });
-    return;
-  }
-
-  const deviceId = String(req.query.deviceId || req.header('x-device-id') || '').slice(0, 64);
-  if (record.kickedDeviceIds.has(deviceId)) {
-    res.status(403).json({
-      code: 'ROOM_KICKED',
-      error: 'You were removed from this room by the host.',
-    });
-    return;
-  }
-
-  const deviceToken = String(req.header('x-device-token') || '');
-  if (!verifyDeviceUploadToken(deviceToken, code, deviceId)) {
-    res.status(401).json({ code: 'UNAUTHORIZED', error: 'Rejoin room to sync state.' });
-    return;
-  }
-
-  const member = record.state.devices.find((d) => d.id === deviceId);
-  if (!member) {
-    res.status(401).json({ code: 'SESSION_EXPIRED', error: 'Session expired. Rejoining...' });
-    return;
-  }
-
-  const now = Date.now();
-  member.lastSeenAt = now;
-  member.online = true;
-
-  let dirty = syncAdvanceRoomPlayback(record, now);
-
-  // Prune stale HTTP-polled devices that haven't polled within HTTP_IDLE_REMOVE_MS (serverless fallback)
-  if (!roomSockets.get(code)?.size) {
-    const staleIds = record.state.devices
-      .filter((d) => d.id !== deviceId && now - d.lastSeenAt > HTTP_IDLE_REMOVE_MS)
-      .map((d) => d.id);
-    for (const staleId of staleIds) {
-      finalizeDeviceRemoval(record, staleId, 'disconnected');
-      dirty = false; // finalizeDeviceRemoval saves & broadcasts
+    const code = normalizeRoomCode(req.params.roomId);
+    const record = await loadRoom(code);
+    if (!record) {
+      res.status(404).json({
+        error: `Room "${code}" was not found or has expired.`,
+        code: 'ROOM_NOT_FOUND',
+        requestId,
+      });
+      return;
     }
+
+    if (record.state.devices.length >= record.state.maxCapacity) {
+      res.status(403).json({
+        error: `Room "${code}" is at full capacity (${record.state.maxCapacity} speakers).`,
+        code: 'ROOM_FULL',
+        requestId,
+      });
+      return;
+    }
+
+    if (record.state.hasPassword && record.passwordSalt && record.passwordHash) {
+      const provided = typeof req.body?.password === 'string' ? req.body.password : '';
+      if (!verifyPassword(provided, record.passwordSalt, record.passwordHash)) {
+        res.status(401).json({
+          error: 'Incorrect room password.',
+          code: 'INVALID_PASSWORD',
+          requestId,
+        });
+        return;
+      }
+    }
+
+    const authToken = signRoomCookie(code);
+    res.cookie(`sb_auth_${code}`, authToken, getRoomCookieOptions(req));
+
+    res.json({ authorized: true, roomId: code, authToken });
+  } catch (err) {
+    console.error(`[req:${requestId}] Password verification failed:`, err instanceof Error ? err.message : String(err));
+    next(Object.assign(new Error('Unable to verify password right now.'), { status: 503, code: 'STORE_UNAVAILABLE' }));
   }
-
-  if (dirty) {
-    broadcastRoomState(record.state);
-    await saveRoom(record);
-  }
-
-  res.json({
-    state: record.state,
-    yourDeviceId: deviceId,
-    yourUploadToken: deviceToken,
-  });
-});
-
-app.post('/api/rooms/:roomId/action', async (req, res) => {
-  const code = normalizeRoomCode(req.params.roomId);
-  const record = await loadRoom(code);
-  if (!record) {
-    res.status(404).json({
-      code: 'ROOM_NOT_FOUND',
-      error: `Room "${code}" does not exist or has expired.`,
-    });
-    return;
-  }
-
-  const deviceId = String(req.header('x-device-id') || '').slice(0, 64);
-  const deviceToken = String(req.header('x-device-token') || '');
-  if (!verifyDeviceUploadToken(deviceToken, code, deviceId)) {
-    res.status(401).json({ error: 'Valid room member session token is required.' });
-    return;
-  }
-
-  if (record.kickedDeviceIds.has(deviceId)) {
-    res.status(403).json({
-      code: 'ROOM_KICKED',
-      error: 'You were removed from this room by the host.',
-    });
-    return;
-  }
-
-  const member = record.state.devices.find((d) => d.id === deviceId);
-  if (!member) {
-    res.status(401).json({ error: 'Session expired. Rejoin the room.' });
-    return;
-  }
-
-  const msg = req.body as ClientWsMessage;
-  if (!msg || typeof msg.type !== 'string') {
-    res.status(400).json({ error: 'Invalid room action payload.' });
-    return;
-  }
-
-  const rateKey = `${code}:${deviceId}`;
-  const chatBucket = httpRateLimits.get(`chat:${rateKey}`) ?? [];
-  const actionBucket = httpRateLimits.get(`action:${rateKey}`) ?? [];
-  httpRateLimits.set(`chat:${rateKey}`, chatBucket);
-  httpRateLimits.set(`action:${rateKey}`, actionBucket);
-
-  const outcome = await processRoomAction(record, member, msg, {
-    chatTimestamps: chatBucket,
-    actionTimestamps: actionBucket,
-  });
-
-  if (outcome.error) {
-    res.status(outcome.error.status).json({
-      error: outcome.error.message,
-      code: outcome.error.code,
-    });
-    return;
-  }
-
-  if (outcome.left) {
-    await saveRoom(record);
-    res.json({ left: true });
-    return;
-  }
-
-  if (outcome.mutated) {
-    broadcastRoomState(record.state);
-    await saveRoom(record);
-  }
-
-  res.json({ state: record.state });
 });
 
 app.post(
@@ -1733,116 +1708,155 @@ app.post(
     type: ['audio/*', 'application/octet-stream'],
     limit: process.env.VERCEL ? '4mb' : '25mb',
   }),
-  async (req, res) => {
-    if (!isSameOriginRequest(req)) {
-      res.status(403).json({ error: 'Cross-origin uploads are not allowed.' });
-      return;
-    }
-
-    const code = normalizeRoomCode(req.params.roomId);
-    const record = await loadRoom(code);
-    if (!record) {
-      res.status(404).json({ error: 'Room not found.' });
-      return;
-    }
-    if (record.state.hasPassword) {
-      const cookies = parseCookies(req.headers.cookie);
-      const authToken = cookies[`sb_auth_${code}`];
-      if (!authToken || !verifyRoomCookie(authToken, code)) {
-        res.status(401).json({ error: 'Room authentication required to upload tracks.' });
+  async (req: RequestWithId, res, next) => {
+    const requestId = req.requestId || crypto.randomUUID();
+    try {
+      const expectedHost = String(req.header('x-forwarded-host') || req.header('host') || '');
+      const origin = req.header('origin');
+      if (origin && !isAllowedOrigin(origin, expectedHost)) {
+        res.status(403).json({ error: 'Cross-origin uploads are not allowed.', code: 'CORS_FORBIDDEN', requestId });
         return;
       }
+
+      const code = normalizeRoomCode(req.params.roomId);
+      const record = await loadRoom(code);
+      if (!record) {
+        res.status(404).json({ error: 'Room not found.', code: 'ROOM_NOT_FOUND', requestId });
+        return;
+      }
+
+      const uploaderDeviceId = String(req.header('x-device-id') || '').slice(0, 64);
+      const uploaderToken = String(req.header('x-device-token') || '');
+      if (!verifyDeviceUploadToken(uploaderToken, code, uploaderDeviceId)) {
+        res.status(401).json({
+          error: 'Valid room member session token is required to upload tracks.',
+          code: 'UNAUTHORIZED',
+          requestId,
+        });
+        return;
+      }
+
+      if (record.state.hasPassword) {
+        const cookies = parseCookies(req.headers.cookie);
+        const cookieToken = cookies[`sb_auth_${code}`];
+        const headerRoomAuth = String(req.header('x-room-auth') || '');
+        const cookieOk = cookieToken ? verifyRoomCookie(cookieToken, code) : false;
+        const headerOk = headerRoomAuth ? verifyRoomCookie(headerRoomAuth, code) : false;
+        // Also allow verified active device members already admitted into the room
+        const activeMember = record.state.devices.some((d) => d.id === uploaderDeviceId && d.online);
+        if (!cookieOk && !headerOk && !activeMember) {
+          res.status(401).json({
+            error: 'Room authentication required to upload tracks.',
+            code: 'PASSWORD_REQUIRED',
+            requestId,
+          });
+          return;
+        }
+      }
+
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+        res.status(400).json({ error: 'Empty audio payload.', code: 'EMPTY_PAYLOAD', requestId });
+        return;
+      }
+
+      const rawMime = String(req.header('content-type') || 'audio/mpeg').split(';')[0].trim().toLowerCase();
+      if (!rawMime.startsWith('audio/') && rawMime !== 'application/octet-stream') {
+        res.status(400).json({ error: 'Only audio file uploads are permitted.', code: 'INVALID_MIME', requestId });
+        return;
+      }
+
+      const isMember = record.state.devices.some((d) => d.id === uploaderDeviceId && d.online);
+      if (!isMember) {
+        res.status(403).json({
+          error: 'Only active room members can upload tracks.',
+          code: 'NOT_A_MEMBER',
+          requestId,
+        });
+        return;
+      }
+
+      if (record.state.controlMode === 'host_only' && record.state.hostDeviceId !== uploaderDeviceId) {
+        res.status(403).json({
+          error: 'Host-only playback mode is active for this room.',
+          code: 'HOST_ONLY',
+          requestId,
+        });
+        return;
+      }
+
+      if (!isValidAudioBuffer(req.body)) {
+        res.status(400).json({
+          error: 'Uploaded file does not appear to be a valid audio file.',
+          code: 'INVALID_AUDIO',
+          requestId,
+        });
+        return;
+      }
+
+      let totalBytes = 0;
+      for (const m of uploadedMedia.values()) totalBytes += m.buffer.length;
+      while (totalBytes + req.body.length > MAX_MEDIA_BYTES && uploadedMedia.size > 0) {
+        const oldestKey = uploadedMedia.keys().next().value;
+        if (!oldestKey) break;
+        const removed = uploadedMedia.get(oldestKey);
+        if (removed) totalBytes -= removed.buffer.length;
+        uploadedMedia.delete(oldestKey);
+      }
+
+      const rawTitle = safeDecode(String(req.header('x-track-title') || 'Uploaded Track')).trim().slice(0, 80);
+      const rawArtist = safeDecode(String(req.header('x-track-artist') || 'Room Upload')).trim().slice(0, 80);
+      const rawAddedBy = safeDecode(String(req.header('x-added-by') || 'Participant')).trim().slice(0, 40);
+      const rawDuration = Number(req.header('x-track-duration') || 180);
+      const durationSec = Number.isFinite(rawDuration) && rawDuration > 0 ? Math.round(rawDuration) : 180;
+
+      const mediaId = crypto.randomUUID();
+      uploadedMedia.set(mediaId, {
+        id: mediaId,
+        mimeType: rawMime === 'application/octet-stream' ? 'audio/mpeg' : rawMime,
+        buffer: req.body,
+        createdAt: Date.now(),
+      });
+
+      const uploadArtwork = '/src/assets/images/cover_808_afterhours_1795418328427.jpg';
+      const newTrack: Track = {
+        id: `upload-${mediaId}`,
+        title: rawTitle || 'Uploaded Track',
+        artist: rawArtist || 'Room Upload',
+        durationSec,
+        bpm: 120,
+        sourceType: 'uploaded',
+        provider: 'uploaded',
+        mediaUrl: `/api/media/${mediaId}`,
+        artworkUrl: uploadArtwork,
+        slideUrls: [uploadArtwork],
+        addedBy: rawAddedBy || 'Participant',
+        addedByDeviceId: uploaderDeviceId,
+        votes: [],
+        addedAt: Date.now(),
+      };
+
+      record.state.queue.push(newTrack);
+      record.state.updatedAt = Date.now();
+      appendSystemChat(record.state, `${newTrack.addedBy} uploaded "${newTrack.title}".`);
+      broadcastRoomState(record.state);
+      await saveRoom(record);
+
+      res.status(201).json({ track: newTrack });
+    } catch (err) {
+      console.error(`[req:${requestId}] Upload failed:`, err instanceof Error ? err.message : String(err));
+      next(err);
     }
-    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
-      res.status(400).json({ error: 'Empty audio payload.' });
-      return;
-    }
-
-    const rawMime = String(req.header('content-type') || 'audio/mpeg').split(';')[0].trim().toLowerCase();
-    if (!rawMime.startsWith('audio/') && rawMime !== 'application/octet-stream') {
-      res.status(400).json({ error: 'Only audio file uploads are permitted.' });
-      return;
-    }
-
-    const uploaderDeviceId = String(req.header('x-device-id') || '').slice(0, 64);
-    const uploaderToken = String(req.header('x-device-token') || '');
-    if (!verifyDeviceUploadToken(uploaderToken, code, uploaderDeviceId)) {
-      res.status(401).json({ error: 'Valid room member session token is required to upload tracks.' });
-      return;
-    }
-
-    const isMember = record.state.devices.some((d) => d.id === uploaderDeviceId && d.online);
-    if (!isMember) {
-      res.status(403).json({ error: 'Only active room members can upload tracks.' });
-      return;
-    }
-
-    if (record.state.controlMode === 'host_only' && record.state.hostDeviceId !== uploaderDeviceId) {
-      res.status(403).json({ error: 'Host-only playback mode is active for this room.' });
-      return;
-    }
-
-    if (!isValidAudioBuffer(req.body)) {
-      res.status(400).json({ error: 'Uploaded file does not appear to be a valid audio file.' });
-      return;
-    }
-
-    let totalBytes = 0;
-    for (const m of uploadedMedia.values()) totalBytes += m.buffer.length;
-    while (totalBytes + req.body.length > MAX_MEDIA_BYTES && uploadedMedia.size > 0) {
-      const oldestKey = uploadedMedia.keys().next().value;
-      if (!oldestKey) break;
-      const removed = uploadedMedia.get(oldestKey);
-      if (removed) totalBytes -= removed.buffer.length;
-      uploadedMedia.delete(oldestKey);
-    }
-
-    const rawTitle = safeDecode(String(req.header('x-track-title') || 'Uploaded Track')).trim().slice(0, 80);
-    const rawArtist = safeDecode(String(req.header('x-track-artist') || 'Room Upload')).trim().slice(0, 80);
-    const rawAddedBy = safeDecode(String(req.header('x-added-by') || 'Participant')).trim().slice(0, 40);
-    const rawDuration = Number(req.header('x-track-duration') || 180);
-    const durationSec = Number.isFinite(rawDuration) && rawDuration > 0 ? Math.round(rawDuration) : 180;
-
-    const mediaId = crypto.randomUUID();
-    uploadedMedia.set(mediaId, {
-      id: mediaId,
-      mimeType: rawMime === 'application/octet-stream' ? 'audio/mpeg' : rawMime,
-      buffer: req.body,
-      createdAt: Date.now(),
-    });
-
-    const uploadArtwork = '/src/assets/images/cover_808_afterhours_1795418328427.jpg';
-    const newTrack: Track = {
-      id: `upload-${mediaId}`,
-      title: rawTitle || 'Uploaded Track',
-      artist: rawArtist || 'Room Upload',
-      durationSec,
-      bpm: 120,
-      sourceType: 'uploaded',
-      provider: 'uploaded',
-      mediaUrl: `/api/media/${mediaId}`,
-      artworkUrl: uploadArtwork,
-      slideUrls: [uploadArtwork],
-      addedBy: rawAddedBy || 'Participant',
-      addedByDeviceId: uploaderDeviceId,
-      votes: [],
-      addedAt: Date.now(),
-    };
-
-    record.state.queue.push(newTrack);
-    record.state.updatedAt = Date.now();
-    appendSystemChat(record.state, `${newTrack.addedBy} uploaded "${newTrack.title}".`);
-    broadcastRoomState(record.state);
-    await saveRoom(record);
-
-    res.status(201).json({ track: newTrack });
   },
 );
 
-app.get('/api/media/:mediaId', (req, res) => {
+app.get('/api/media/:mediaId', (req: RequestWithId, res) => {
   const media = uploadedMedia.get(req.params.mediaId);
   if (!media) {
-    res.status(404).json({ error: 'Audio track expired or not found.' });
+    res.status(404).json({
+      error: 'Audio track expired or not found.',
+      code: 'MEDIA_NOT_FOUND',
+      requestId: req.requestId,
+    });
     return;
   }
 
@@ -1873,32 +1887,46 @@ app.get('/api/media/:mediaId', (req, res) => {
   res.end(media.buffer);
 });
 
-app.use('/api', (_req, res) => {
-  res.status(404).json({ error: 'API endpoint not found.' });
+app.use('/api', (req: RequestWithId, res) => {
+  res.status(404).json({
+    error: 'API endpoint not found.',
+    code: 'NOT_FOUND',
+    requestId: req.requestId,
+  });
 });
 
 app.use(
   (
-    err: Error & { status?: number; type?: string },
-    req: express.Request,
+    err: Error & { status?: number; type?: string; code?: string },
+    req: RequestWithId,
     res: express.Response,
     next: express.NextFunction,
   ) => {
+    const requestId = req.requestId || crypto.randomUUID();
     if (res.headersSent) {
       next(err);
       return;
     }
     if (err instanceof SyntaxError && 'body' in err) {
-      res.status(400).json({ error: 'Invalid JSON request body.' });
+      res.status(400).json({ error: 'Invalid JSON request body.', code: 'INVALID_JSON', requestId });
       return;
     }
     if (err.type === 'entity.too.large' || err.status === 413) {
-      res.status(413).json({ error: 'Uploaded payload exceeds the maximum allowed size.' });
+      res.status(413).json({
+        error: 'Uploaded payload exceeds the maximum allowed size.',
+        code: 'PAYLOAD_TOO_LARGE',
+        requestId,
+      });
       return;
     }
     if (req.path.startsWith('/api/')) {
-      console.error('API error:', err.message);
-      res.status(500).json({ error: 'Internal server error.' });
+      const status = typeof err.status === 'number' && err.status >= 400 ? err.status : 500;
+      console.error(`[req:${requestId}] API error (${status}):`, err.message);
+      res.status(status).json({
+        error: status >= 500 ? (err.message || 'Internal server error.') : err.message,
+        code: err.code || 'INTERNAL_ERROR',
+        requestId,
+      });
       return;
     }
     next(err);
