@@ -414,8 +414,12 @@ export function RoomWorkspace({ roomId, onLeaveRoom }: RoomWorkspaceProps) {
       if (isHtmlAudioTrack && audio && !audio.paused && audio.readyState >= 2) {
         const driftMs = (audio.currentTime - expectedPos) * 1000;
         setLocalDriftMs(Math.round(driftMs * 10) / 10);
-        if (Math.abs(driftMs) > 22) {
-          audio.currentTime = Math.max(0, expectedPos);
+        const maxSeekable =
+          Number.isFinite(audio.duration) && audio.duration > 0.2
+            ? Math.min(audio.duration - 0.05, expectedPos)
+            : expectedPos;
+        if (Math.abs(driftMs) > 22 && maxSeekable >= 0 && expectedPos < syncTrackDuration - 0.2) {
+          audio.currentTime = maxSeekable;
         }
       }
     }, 250);

@@ -157,6 +157,17 @@ async function runTests() {
       assert.equal(legacyResp.status, 410);
       const legacyBody = (await legacyResp.json()) as Record<string, unknown>;
       assert.equal(legacyBody.code, 'CLIENT_REFRESH_REQUIRED');
+
+      const fbUnset = await fetch(`${srv.baseUrl}/api/firebase-config`);
+      assert.equal(fbUnset.status, 200);
+      const fbUnsetJson = (await fbUnset.json()) as {
+        configured: boolean;
+        config: unknown;
+        missing: string[];
+      };
+      assert.equal(fbUnsetJson.configured, false);
+      assert.equal(fbUnsetJson.config, null);
+      assert.equal(fbUnsetJson.missing.length, 5);
     });
 
     await testCase('Vercel api/index rewrite handler forwards __path cleanly and enforces serverless mode', async () => {
@@ -184,6 +195,49 @@ async function runTests() {
         assert.equal(uploadResp.status, 501);
         const uploadJson = (await uploadResp.json()) as Record<string, unknown>;
         assert.equal(uploadJson.code, 'SERVERLESS_MEDIA_UNSUPPORTED');
+
+        // Verify runtime Firebase config normalization and zero secret leakage when env vars exist
+        const prevFb = {
+          k: process.env.FIREBASE_API_KEY,
+          a: process.env.FIREBASE_AUTH_DOMAIN,
+          p: process.env.FIREBASE_PROJECT_ID,
+          d: process.env.FIREBASE_DATABASE_URL,
+          i: process.env.FIREBASE_APP_ID,
+        };
+        process.env.FIREBASE_API_KEY = '"test-api-key"';
+        process.env.FIREBASE_AUTH_DOMAIN = 'syncbeats-test.firebaseapp.com';
+        process.env.FIREBASE_PROJECT_ID = 'syncbeats-test';
+        process.env.FIREBASE_DATABASE_URL = 'https://syncbeats-test-default-rtdb.firebaseio.com/';
+        process.env.FIREBASE_APP_ID = '1:123456:web:abcdef';
+        try {
+          const fbCfgResp = await fetch(`${vBase}/api/index?__path=firebase-config`);
+          assert.equal(fbCfgResp.status, 200);
+          assert.equal(fbCfgResp.headers.get('cache-control'), 'no-store');
+          const fbCfgJson = (await fbCfgResp.json()) as {
+            configured: boolean;
+            config: Record<string, string>;
+            missing: string[];
+          };
+          assert.equal(fbCfgJson.configured, true);
+          assert.deepEqual(fbCfgJson.missing, []);
+          assert.equal(fbCfgJson.config.apiKey, 'test-api-key');
+          assert.equal(
+            fbCfgJson.config.databaseURL,
+            'https://syncbeats-test-default-rtdb.firebaseio.com',
+          );
+          assert.equal('ROOM_PASSWORD_PEPPER' in fbCfgJson.config, false);
+        } finally {
+          for (const [envName, val] of [
+            ['FIREBASE_API_KEY', prevFb.k],
+            ['FIREBASE_AUTH_DOMAIN', prevFb.a],
+            ['FIREBASE_PROJECT_ID', prevFb.p],
+            ['FIREBASE_DATABASE_URL', prevFb.d],
+            ['FIREBASE_APP_ID', prevFb.i],
+          ] as const) {
+            if (val === undefined) delete process.env[envName];
+            else process.env[envName] = val;
+          }
+        }
       } finally {
         if (prevVercel === undefined) delete process.env.VERCEL;
         else process.env.VERCEL = prevVercel;

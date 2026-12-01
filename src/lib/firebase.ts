@@ -8,38 +8,138 @@ import {
   type User,
 } from 'firebase/auth';
 import { getDatabase, type Database } from 'firebase/database';
+import { fetchApi } from './config';
 
-const firebaseConfig = {
-  apiKey: String(import.meta.env.VITE_FIREBASE_API_KEY || '').trim(),
-  authDomain: String(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || '').trim(),
-  projectId: String(import.meta.env.VITE_FIREBASE_PROJECT_ID || '').trim(),
-  databaseURL: String(import.meta.env.VITE_FIREBASE_DATABASE_URL || '').trim(),
-  appId: String(import.meta.env.VITE_FIREBASE_APP_ID || '').trim(),
-};
+export interface FirebasePublicConfig {
+  apiKey: string;
+  authDomain: string;
+  projectId: string;
+  databaseURL: string;
+  appId: string;
+}
 
-const REQUIRED_KEYS: Array<{ env: string; value: string }> = [
-  { env: 'VITE_FIREBASE_API_KEY', value: firebaseConfig.apiKey },
-  { env: 'VITE_FIREBASE_AUTH_DOMAIN', value: firebaseConfig.authDomain },
-  { env: 'VITE_FIREBASE_PROJECT_ID', value: firebaseConfig.projectId },
-  { env: 'VITE_FIREBASE_DATABASE_URL', value: firebaseConfig.databaseURL },
-  { env: 'VITE_FIREBASE_APP_ID', value: firebaseConfig.appId },
-];
+function cleanConfigValue(raw: unknown, stripTrailingSlash = false): string {
+  let val = String(raw || '').trim();
+  if (
+    val.length >= 2 &&
+    ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))
+  ) {
+    val = val.slice(1, -1).trim();
+  }
+  return stripTrailingSlash ? val.replace(/\/+$/, '') : val;
+}
 
-export const missingFirebaseEnvVars: string[] = REQUIRED_KEYS.filter((k) => !k.value).map(
-  (k) => k.env,
-);
+function readBuildTimeConfig(): FirebasePublicConfig {
+  return {
+    apiKey: cleanConfigValue(import.meta.env.VITE_FIREBASE_API_KEY),
+    authDomain: cleanConfigValue(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN),
+    projectId: cleanConfigValue(import.meta.env.VITE_FIREBASE_PROJECT_ID),
+    databaseURL: cleanConfigValue(import.meta.env.VITE_FIREBASE_DATABASE_URL, true),
+    appId: cleanConfigValue(import.meta.env.VITE_FIREBASE_APP_ID),
+  };
+}
 
-export const isFirebaseConfigured = missingFirebaseEnvVars.length === 0;
+function computeMissingKeys(cfg: FirebasePublicConfig): string[] {
+  const missing: string[] = [];
+  if (!cfg.apiKey) missing.push('VITE_FIREBASE_API_KEY');
+  if (!cfg.authDomain) missing.push('VITE_FIREBASE_AUTH_DOMAIN');
+  if (!cfg.projectId) missing.push('VITE_FIREBASE_PROJECT_ID');
+  if (!cfg.databaseURL) missing.push('VITE_FIREBASE_DATABASE_URL');
+  if (!cfg.appId) missing.push('VITE_FIREBASE_APP_ID');
+  return missing;
+}
+
+const buildConfig = readBuildTimeConfig();
+
+export let missingFirebaseEnvVars: string[] = computeMissingKeys(buildConfig);
+export let isFirebaseConfigured = missingFirebaseEnvVars.length === 0;
 
 let appInstance: FirebaseApp | null = null;
 let authInstance: Auth | null = null;
 let dbInstance: Database | null = null;
 let authSignInPromise: Promise<User> | null = null;
+let runtimeInitPromise: Promise<boolean> | null = null;
+
+const listeners = new Set<() => void>();
+
+function notifyConfigListeners() {
+  for (const cb of listeners) {
+    cb();
+  }
+}
+
+function activateFirebase(cfg: FirebasePublicConfig): boolean {
+  const missing = computeMissingKeys(cfg);
+  missingFirebaseEnvVars = missing;
+  if (missing.length > 0) {
+    isFirebaseConfigured = false;
+    notifyConfigListeners();
+    return false;
+  }
+
+  if (!appInstance) {
+    appInstance = getApps().length > 0 ? getApps()[0] : initializeApp(cfg);
+    authInstance = getAuth(appInstance);
+    dbInstance = getDatabase(appInstance);
+  }
+  isFirebaseConfigured = true;
+  notifyConfigListeners();
+  return true;
+}
 
 if (isFirebaseConfigured) {
-  appInstance = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
-  authInstance = getAuth(appInstance);
-  dbInstance = getDatabase(appInstance);
+  activateFirebase(buildConfig);
+}
+
+export function subscribeFirebaseConfig(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export async function ensureFirebaseInitialized(): Promise<boolean> {
+  if (isFirebaseConfigured && dbInstance && authInstance) {
+    return true;
+  }
+  if (!runtimeInitPromise) {
+    runtimeInitPromise = (async () => {
+      try {
+        const resp = await fetchApi('/api/firebase-config', { cache: 'no-store' });
+        if (!resp.ok) {
+          notifyConfigListeners();
+          return false;
+        }
+        const payload = (await resp.json()) as {
+          configured?: boolean;
+          config?: FirebasePublicConfig | null;
+          missing?: string[];
+        };
+        if (payload.configured && payload.config) {
+          return activateFirebase({
+            apiKey: cleanConfigValue(payload.config.apiKey),
+            authDomain: cleanConfigValue(payload.config.authDomain),
+            projectId: cleanConfigValue(payload.config.projectId),
+            databaseURL: cleanConfigValue(payload.config.databaseURL, true),
+            appId: cleanConfigValue(payload.config.appId),
+          });
+        }
+        if (Array.isArray(payload.missing) && payload.missing.length > 0) {
+          missingFirebaseEnvVars = payload.missing;
+        }
+        notifyConfigListeners();
+        return false;
+      } catch {
+        notifyConfigListeners();
+        return false;
+      } finally {
+        if (!isFirebaseConfigured) {
+          runtimeInitPromise = null;
+        }
+      }
+    })();
+  }
+  return runtimeInitPromise;
 }
 
 export function getFirebaseAuth(): Auth {
@@ -61,6 +161,7 @@ export function getFirebaseDb(): Database {
 }
 
 export async function ensureSignedIn(): Promise<User> {
+  await ensureFirebaseInitialized();
   const auth = getFirebaseAuth();
   if (auth.currentUser) {
     return auth.currentUser;

@@ -16,6 +16,7 @@ import type {
 } from '../../shared/types';
 import { fetchApi, readApiError } from './config';
 import {
+  ensureFirebaseInitialized,
   ensureSignedIn,
   formatFirebaseError,
   getFirebaseDb,
@@ -179,9 +180,10 @@ async function deriveRoomPasswordKey(
 export async function createListeningRoom(
   input: CreateRoomInput,
 ): Promise<{ roomId: string }> {
-  if (!isFirebaseConfigured) {
+  const ready = await ensureFirebaseInitialized();
+  if (!ready || !isFirebaseConfigured) {
     throw new Error(
-      'Firebase Realtime Database is not configured. Add VITE_FIREBASE_* environment variables.',
+      'Firebase Realtime Database is not configured. Add VITE_FIREBASE_* environment variables in Vercel and redeploy.',
     );
   }
 
@@ -228,7 +230,7 @@ export async function createListeningRoom(
     };
   });
 
-  const welcomeMsgId = `sys-${now}`;
+  const welcomeMsgId = `sys-${now}-${Math.random().toString(36).slice(2, 6)}`;
   const firstTrack = BUILTIN_CATALOG.afterhours;
 
   try {
@@ -373,10 +375,18 @@ export async function lookupRoomForJoin(rawCode: string): Promise<{
 
   let memberCount = 0;
   if (!meta.hasPassword || alreadyMember) {
-    const slotsSnap = await get(ref(db, `rooms/${code}/slots`));
-    if (slotsSnap.exists()) {
-      const val = slotsSnap.val() as Record<string, unknown>;
-      memberCount = Object.keys(val).length;
+    const [devicesSnap, slotsSnap] = await Promise.all([
+      get(ref(db, `rooms/${code}/devices`)),
+      get(ref(db, `rooms/${code}/slots`)),
+    ]);
+    if (devicesSnap.exists()) {
+      const devicesVal = devicesSnap.val() as Record<string, { online?: boolean }>;
+      memberCount = Object.entries(devicesVal).filter(
+        ([uidKey, dev]) => uidKey !== user.uid && dev?.online === true,
+      ).length;
+    } else if (slotsSnap.exists()) {
+      const slotsVal = slotsSnap.val() as Record<string, { uid?: string }>;
+      memberCount = Object.values(slotsVal).filter((s) => s?.uid && s.uid !== user.uid).length;
     }
   } else {
     const dirSnap = await get(ref(db, `roomDirectory/${code}/memberCount`));
@@ -430,16 +440,17 @@ export function subscribePublicRooms(
   onRooms: (rooms: PublicRoomSummary[]) => void,
   onError?: (message: string) => void,
 ): Unsubscribe {
-  if (!isFirebaseConfigured) {
-    onRooms([]);
-    return () => undefined;
-  }
-
   let unsubValue: Unsubscribe | null = null;
   let cancelled = false;
 
   void (async () => {
     try {
+      const ready = await ensureFirebaseInitialized();
+      if (cancelled) return;
+      if (!ready || !isFirebaseConfigured) {
+        onRooms([]);
+        return;
+      }
       await ensureSignedIn();
       if (cancelled) return;
       const db = getFirebaseDb();

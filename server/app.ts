@@ -574,6 +574,50 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
+function cleanEnvValue(raw: string | undefined): string {
+  const trimmed = String(raw || '').trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function readEnvFirst(...names: string[]): string {
+  for (const name of names) {
+    const val = cleanEnvValue(process.env[name]);
+    if (val) return val;
+  }
+  return '';
+}
+
+app.get('/api/firebase-config', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const config = {
+    apiKey: readEnvFirst('VITE_FIREBASE_API_KEY', 'FIREBASE_API_KEY', 'NEXT_PUBLIC_FIREBASE_API_KEY'),
+    authDomain: readEnvFirst('VITE_FIREBASE_AUTH_DOMAIN', 'FIREBASE_AUTH_DOMAIN', 'NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN'),
+    projectId: readEnvFirst('VITE_FIREBASE_PROJECT_ID', 'FIREBASE_PROJECT_ID', 'NEXT_PUBLIC_FIREBASE_PROJECT_ID'),
+    databaseURL: readEnvFirst('VITE_FIREBASE_DATABASE_URL', 'FIREBASE_DATABASE_URL', 'NEXT_PUBLIC_FIREBASE_DATABASE_URL').replace(/\/+$/, ''),
+    appId: readEnvFirst('VITE_FIREBASE_APP_ID', 'FIREBASE_APP_ID', 'NEXT_PUBLIC_FIREBASE_APP_ID'),
+  };
+
+  const missing: string[] = [];
+  if (!config.apiKey) missing.push('VITE_FIREBASE_API_KEY');
+  if (!config.authDomain) missing.push('VITE_FIREBASE_AUTH_DOMAIN');
+  if (!config.projectId) missing.push('VITE_FIREBASE_PROJECT_ID');
+  if (!config.databaseURL) missing.push('VITE_FIREBASE_DATABASE_URL');
+  if (!config.appId) missing.push('VITE_FIREBASE_APP_ID');
+
+  res.json({
+    configured: missing.length === 0,
+    config: missing.length === 0 ? config : null,
+    missing,
+  });
+});
+
 app.post('/api/rooms/derive-key', (req: RequestWithId, res) => {
   const requestId = req.requestId || crypto.randomUUID();
   const clientIp = getClientIp(req);

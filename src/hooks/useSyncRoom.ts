@@ -13,6 +13,7 @@ import {
 import type { BuiltinBeatKey, ControlMode, RoomState, Track } from '../../shared/types';
 import { fetchApi, readApiError } from '../lib/config';
 import {
+  ensureFirebaseInitialized,
   ensureSignedIn,
   formatFirebaseError,
   getFirebaseDb,
@@ -63,6 +64,7 @@ export function useSyncRoom(rawRoomId: string) {
   const unmountedRef = useRef(false);
   const kickedRef = useRef(false);
   const leavingExplicitlyRef = useRef(false);
+  const reclaimingSlotRef = useRef(false);
   const joinGenerationRef = useRef(0);
   const roomUnsubRef = useRef<Unsubscribe | null>(null);
   const kickedUnsubRef = useRef<Unsubscribe | null>(null);
@@ -375,70 +377,114 @@ export function useSyncRoom(rawRoomId: string) {
     kickedRef.current = false;
     hasConnectedOnceRef.current = false;
 
-    if (!isFirebaseConfigured) {
-      setConnectionStatus('unavailable');
-      setConnected(false);
-      setErrorCode('FIREBASE_NOT_CONFIGURED');
-      setError(
-        'Firebase Realtime Database is not configured. Add VITE_FIREBASE_* environment variables.',
-      );
-      return;
-    }
+    let rttTimer: number | null = null;
 
-    const db = getFirebaseDb();
+    void (async () => {
+      const ready = await ensureFirebaseInitialized();
+      if (unmountedRef.current) return;
 
-    connectedUnsubRef.current = onValue(ref(db, '.info/connected'), (snap) => {
-      const isNowConnected = Boolean(snap.val());
-      setConnected(isNowConnected);
-      if (isNowConnected) {
-        hasConnectedOnceRef.current = true;
-        setConnectionStatus('connected');
-        if (deviceIdRef.current && mySlotRef.current !== null) {
-          registerDisconnectHandlers(roomId, deviceIdRef.current, mySlotRef.current);
-          void update(ref(db, `rooms/${roomId}/devices/${deviceIdRef.current}`), {
-            online: true,
-            lastSeenAt: serverTimestamp(),
-          });
+      if (!ready || !isFirebaseConfigured) {
+        setConnectionStatus('unavailable');
+        setConnected(false);
+        setErrorCode('FIREBASE_NOT_CONFIGURED');
+        setError(
+          'Firebase Realtime Database is not configured. Add VITE_FIREBASE_* environment variables in Vercel and redeploy.',
+        );
+        return;
+      }
+
+      const db = getFirebaseDb();
+
+      connectedUnsubRef.current = onValue(ref(db, '.info/connected'), (snap) => {
+        const isNowConnected = Boolean(snap.val());
+        setConnected(isNowConnected);
+        if (isNowConnected) {
+          const wasReconnect = hasConnectedOnceRef.current;
+          hasConnectedOnceRef.current = true;
+          setConnectionStatus('connected');
+
+          const uid = deviceIdRef.current;
+          if (
+            wasReconnect &&
+            uid &&
+            mySlotRef.current !== null &&
+            !leavingExplicitlyRef.current &&
+            !kickedRef.current &&
+            !reclaimingSlotRef.current
+          ) {
+            reclaimingSlotRef.current = true;
+            void (async () => {
+              try {
+                const maxCap = Math.max(
+                  2,
+                  Math.min(50, Number(roomStateRef.current?.maxCapacity) || 16),
+                );
+                const slot = await claimMemberSlot(roomId, uid, maxCap);
+                if (unmountedRef.current || leavingExplicitlyRef.current || kickedRef.current) {
+                  return;
+                }
+                if (slot === null) {
+                  setConnectionStatus('unavailable');
+                  setErrorCode('ROOM_FULL');
+                  setError(`Room "${roomId}" filled up while you were disconnected.`);
+                  return;
+                }
+                mySlotRef.current = slot;
+                registerDisconnectHandlers(roomId, uid, slot);
+                await update(ref(db, `rooms/${roomId}/devices/${uid}`), {
+                  slot,
+                  online: true,
+                  lastSeenAt: serverTimestamp(),
+                });
+              } catch {
+                // Handled by room state listener if session ended or permissions changed
+              } finally {
+                reclaimingSlotRef.current = false;
+              }
+            })();
+          }
+        } else {
+          setConnectionStatus(hasConnectedOnceRef.current ? 'reconnecting' : 'connecting');
         }
-      } else {
-        setConnectionStatus(hasConnectedOnceRef.current ? 'reconnecting' : 'connecting');
-      }
-    });
+      });
 
-    offsetUnsubRef.current = onValue(ref(db, '.info/serverTimeOffset'), (snap) => {
-      const offset = Math.round(Number(snap.val()) || 0);
-      clockOffsetRef.current = offset;
-      setClockOffsetMs(offset);
-    });
+      offsetUnsubRef.current = onValue(ref(db, '.info/serverTimeOffset'), (snap) => {
+        const offset = Math.round(Number(snap.val()) || 0);
+        clockOffsetRef.current = offset;
+        setClockOffsetMs(offset);
+      });
 
-    const measureRtt = async () => {
-      const start = performance.now();
-      try {
-        await fetchApi('/api/health', { cache: 'no-store' });
-        const elapsed = Math.max(1, Math.round(performance.now() - start));
-        rttRef.current = elapsed;
-        setRttMs(elapsed);
-      } catch {
-        // Keep last measured RTT
-      }
-    };
-    void measureRtt();
-    const rttTimer = window.setInterval(() => {
+      const measureRtt = async () => {
+        const start = performance.now();
+        try {
+          await fetchApi('/api/health', { cache: 'no-store' });
+          const elapsed = Math.max(1, Math.round(performance.now() - start));
+          rttRef.current = elapsed;
+          setRttMs(elapsed);
+        } catch {
+          // Keep last measured RTT
+        }
+      };
       void measureRtt();
-    }, 25_000);
+      rttTimer = window.setInterval(() => {
+        void measureRtt();
+      }, 25_000);
 
-    const gen = ++joinGenerationRef.current;
-    void attachRoomListeners(gen);
+      const gen = ++joinGenerationRef.current;
+      void attachRoomListeners(gen);
+    })();
 
     return () => {
       unmountedRef.current = true;
-      window.clearInterval(rttTimer);
+      if (rttTimer !== null) {
+        window.clearInterval(rttTimer);
+      }
       connectedUnsubRef.current?.();
       offsetUnsubRef.current?.();
       roomUnsubRef.current?.();
       kickedUnsubRef.current?.();
     };
-  }, [attachRoomListeners, registerDisconnectHandlers, roomId]);
+  }, [attachRoomListeners, claimMemberSlot, registerDisconnectHandlers, roomId]);
 
   const submitRoomPassword = useCallback(
     async (password: string): Promise<string | null> => {
@@ -475,12 +521,14 @@ export function useSyncRoom(rawRoomId: string) {
         const ownerUid = raw?.meta?.ownerUid || '';
 
         if (onlineOthers.length === 0 && ownerUid === uid) {
-          await set(ref(db, `rooms/${roomId}`), null);
+          await set(ref(db, `rooms/${roomId}`), null).catch(() => undefined);
           if (state?.visibility === 'public') {
-            await set(ref(db, `roomDirectory/${roomId}`), null);
+            await set(ref(db, `roomDirectory/${roomId}`), null).catch(() => undefined);
           }
-          await set(ref(db, `roomSecrets/${roomId}`), null);
-          await set(ref(db, `roomMeta/${roomId}`), null);
+          if (state?.hasPassword) {
+            await set(ref(db, `roomSecrets/${roomId}`), null).catch(() => undefined);
+          }
+          await set(ref(db, `roomMeta/${roomId}`), null).catch(() => undefined);
           return;
         }
 
@@ -675,9 +723,10 @@ export function useSyncRoom(rawRoomId: string) {
       const meta = BUILTIN_CATALOG[builtinKey];
       if (!meta) return;
       const now = Date.now();
+      const rand = Math.random().toString(36).slice(2, 6);
       const track: Track = {
         ...meta,
-        id: `builtin-${builtinKey}-${now}`,
+        id: `builtin-${builtinKey}-${now}-${rand}`,
         addedBy: localDeviceNameRef.current,
         addedByDeviceId: uid,
         votes: [],
@@ -816,7 +865,15 @@ export function useSyncRoom(rawRoomId: string) {
   const reportTelemetry = useCallback(
     (driftMs: number, audioReady: boolean) => {
       const uid = deviceIdRef.current;
-      if (!uid || mySlotRef.current === null || !isFirebaseConfigured) return;
+      if (
+        !uid ||
+        mySlotRef.current === null ||
+        !isFirebaseConfigured ||
+        reclaimingSlotRef.current ||
+        leavingExplicitlyRef.current
+      ) {
+        return;
+      }
       const db = getFirebaseDb();
       void update(ref(db, `rooms/${roomId}/devices/${uid}`), {
         rttMs: rttRef.current,
@@ -878,7 +935,7 @@ export function useSyncRoom(rawRoomId: string) {
 
       const targetDev = state.devices.find((d) => d.id === targetDeviceId);
       const db = getFirebaseDb();
-      const sysId = `sys-${Date.now()}`;
+      const sysId = `sys-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       void update(ref(db, `rooms/${roomId}`), {
         'meta/hostUid': targetDeviceId,
         'meta/updatedAt': Date.now(),
@@ -907,7 +964,7 @@ export function useSyncRoom(rawRoomId: string) {
       const targetSlot = raw?.devices?.[targetDeviceId]?.slot;
       const targetName = raw?.devices?.[targetDeviceId]?.name || 'Speaker';
       const db = getFirebaseDb();
-      const sysId = `sys-${Date.now()}`;
+      const sysId = `sys-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
       const updates: Record<string, unknown> = {
         [`kicked/${targetDeviceId}`]: true,
