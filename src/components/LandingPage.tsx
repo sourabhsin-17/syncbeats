@@ -17,12 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { getBuiltinTrackUrl, LandingSyncDemoAudio } from '../lib/audioEngine';
-import {
-  ensureFirebaseInitialized,
-  isFirebaseConfigured,
-  missingFirebaseEnvVars,
-  subscribeFirebaseConfig,
-} from '../lib/firebase';
+import { isFirebaseConfigured, missingFirebaseEnvVars } from '../lib/firebase';
 import {
   lookupRoomForJoin,
   normalizeRoomCode,
@@ -271,24 +266,7 @@ export function LandingPage({
   const [demoStep, setDemoStep] = useState(0);
   const [openFaqIndex, setOpenFaqIndex] = useState<number | null>(0);
 
-  const [firebaseReady, setFirebaseReady] = useState<boolean>(isFirebaseConfigured);
-  const [firebaseChecking, setFirebaseChecking] = useState<boolean>(!isFirebaseConfigured);
-
   const demoAudioRef = useRef<LandingSyncDemoAudio | null>(null);
-
-  useEffect(() => {
-    const unsub = subscribeFirebaseConfig(() => {
-      setFirebaseReady(isFirebaseConfigured);
-      setFirebaseChecking(false);
-    });
-    if (!isFirebaseConfigured) {
-      void ensureFirebaseInitialized().finally(() => {
-        setFirebaseReady(isFirebaseConfigured);
-        setFirebaseChecking(false);
-      });
-    }
-    return unsub;
-  }, []);
 
   const refreshPublicRooms = useCallback(() => {
     setLoadingRooms(true);
@@ -312,7 +290,7 @@ export function LandingPage({
     return () => {
       unsub();
     };
-  }, [roomsSubKey, firebaseReady]);
+  }, [roomsSubKey]);
 
   useEffect(() => {
     demoAudioRef.current = new LandingSyncDemoAudio();
@@ -1314,11 +1292,11 @@ export function LandingPage({
                   </div>
                 </div>
 
-                {!firebaseChecking && !firebaseReady ? (
+                {!isFirebaseConfigured ? (
                   <div className="glass rounded-2xl p-6 text-sm text-amber-200 border border-amber-500/30">
                     Firebase Realtime Database is not configured. Add{' '}
                     <span className="font-mono text-xs">{missingFirebaseEnvVars.join(', ')}</span>{' '}
-                    in Vercel Environment Variables and refresh to enable live rooms.
+                    in Vercel environment variables and redeploy to enable live rooms.
                   </div>
                 ) : roomsLoadError ? (
                   <div className="glass rounded-2xl p-6 text-sm text-rose-300 border border-rose-500/30">
@@ -1512,14 +1490,14 @@ export function LandingPage({
             </div>
 
             <form onSubmit={(e) => void handleCreateSubmit(e)} className="space-y-4">
-              {!firebaseChecking && !firebaseReady && (
+              {!isFirebaseConfigured && (
                 <div
                   role="alert"
                   className="rounded-xl border border-amber-500/40 bg-amber-950/35 px-3.5 py-2.5 text-xs text-amber-200 leading-relaxed"
                 >
                   Firebase Realtime Database is not configured on this deployment. Add{' '}
                   <span className="font-mono text-[11px]">{missingFirebaseEnvVars.join(', ')}</span>{' '}
-                  in Vercel Project Settings -&gt; Environment Variables, then redeploy.
+                  in Vercel Environment Variables and redeploy.
                 </div>
               )}
 
@@ -1641,7 +1619,7 @@ export function LandingPage({
                 </div>
               </div>
 
-              {createModalError && firebaseReady && (
+              {createModalError && (
                 <p role="alert" className="text-xs text-rose-400">
                   {createModalError}
                 </p>
@@ -1660,10 +1638,10 @@ export function LandingPage({
                 </button>
                 <button
                   type="submit"
-                  disabled={isCreating || firebaseChecking || !firebaseReady}
-                  className="px-5 py-2.5 text-sm font-bold text-white bg-[#FF4D1C] hover:bg-[#FF6438] disabled:opacity-50 rounded-xl transition-colors cursor-pointer disabled:cursor-not-allowed"
+                  disabled={isCreating}
+                  className="px-5 py-2.5 text-sm font-bold text-white bg-[#FF4D1C] hover:bg-[#FF6438] disabled:opacity-60 rounded-xl transition-colors cursor-pointer"
                 >
-                  {isCreating ? 'Opening...' : firebaseChecking ? 'Checking...' : 'Drop Room'}
+                  {isCreating ? 'Opening...' : 'Drop Room'}
                 </button>
               </div>
             </form>

@@ -123,8 +123,14 @@ export function YouTubeSyncPlayer({
   const onDurationRef = useRef(onDurationDetected);
   const onEndedRef = useRef(onTrackEnded);
   const onDriftRef = useRef(onSyncDrift);
+  const syncRef = useRef({ anchorPositionSec, anchorServerTime, clockOffsetMs, isPlaying });
+  const lastSeekAtRef = useRef(0);
   const [ready, setReady] = useState(false);
   const [ytError, setYtError] = useState<string | null>(null);
+
+  useEffect(() => {
+    syncRef.current = { anchorPositionSec, anchorServerTime, clockOffsetMs, isPlaying };
+  }, [anchorPositionSec, anchorServerTime, clockOffsetMs, isPlaying]);
 
   useEffect(() => {
     onDurationRef.current = onDurationDetected;
@@ -175,6 +181,23 @@ export function YouTubeSyncPlayer({
                 reportedDurationRef.current = true;
                 onDurationRef.current?.(Math.round(dur));
               }
+              if (evt.data === 1 && syncRef.current.isPlaying) {
+                const {
+                  anchorPositionSec: aPos,
+                  anchorServerTime: aTime,
+                  clockOffsetMs: offset,
+                } = syncRef.current;
+                const serverNow = Date.now() + offset;
+                const expected = aPos + Math.max(0, (serverNow - aTime) / 1000);
+                const actual = playerRef.current?.getCurrentTime?.() ?? expected;
+                const driftMs = (actual - expected) * 1000;
+                onDriftRef.current?.(driftMs);
+                const now = Date.now();
+                if (Math.abs(driftMs) > 250 && now - lastSeekAtRef.current > 1800) {
+                  lastSeekAtRef.current = now;
+                  playerRef.current?.seekTo(expected, true);
+                }
+              }
               if (evt.data === 0) {
                 onEndedRef.current?.();
               }
@@ -220,7 +243,8 @@ export function YouTubeSyncPlayer({
     const targetSec = Math.max(0, anchorPositionSec + elapsed);
 
     const current = player.getCurrentTime?.() ?? 0;
-    if (Math.abs(current - targetSec) > 1.2) {
+    if (Math.abs(current - targetSec) > 0.25) {
+      lastSeekAtRef.current = Date.now();
       player.seekTo(targetSec, true);
     }
 
@@ -246,10 +270,12 @@ export function YouTubeSyncPlayer({
       const actual = player.getCurrentTime?.() ?? expected;
       const driftMs = (actual - expected) * 1000;
       onDriftRef.current?.(driftMs);
-      if (Math.abs(driftMs) > 1500) {
+      const now = Date.now();
+      if (Math.abs(driftMs) > 350 && now - lastSeekAtRef.current > 1800) {
+        lastSeekAtRef.current = now;
         player.seekTo(expected, true);
       }
-    }, 1000);
+    }, 400);
     return () => clearInterval(id);
   }, [anchorPositionSec, anchorServerTime, clockOffsetMs, isPlaying, ready]);
 

@@ -305,6 +305,7 @@ export function RoomWorkspace({ roomId, onLeaveRoom }: RoomWorkspaceProps) {
     }
 
     if (!syncIsPlaying) {
+      audio.playbackRate = 1;
       audio.pause();
       const targetPos = Math.max(0, Math.min(syncTrackDuration, syncAnchorPos));
       if (Math.abs(audio.currentTime - targetPos) > 0.05 && audio.readyState >= 1) {
@@ -318,17 +319,29 @@ export function RoomWorkspace({ roomId, onLeaveRoom }: RoomWorkspaceProps) {
     const serverNow = Date.now() + latestClockOffsetRef.current;
     const delayUntilAnchorMs = syncAnchorTime - serverNow;
 
+    const getExpectedPos = () => {
+      const nowServer = Date.now() + latestClockOffsetRef.current;
+      const elapsedSec = Math.max(0, (nowServer - syncAnchorTime) / 1000);
+      return Math.min(Math.max(0, syncTrackDuration - 0.05), syncAnchorPos + elapsedSec);
+    };
+
     const startAtCalculatedPosition = async () => {
       const activeAudio = audioRef.current;
       const latestRoom = latestRoomStateRef.current;
       if (!activeAudio || !latestRoom?.isPlaying) return;
 
-      const nowServer = Date.now() + latestClockOffsetRef.current;
-      const elapsedSec = Math.max(0, (nowServer - syncAnchorTime) / 1000);
-      const targetPos = Math.min(
-        Math.max(0, syncTrackDuration - 0.05),
-        syncAnchorPos + elapsedSec,
-      );
+      activeAudio.playbackRate = 1;
+      const targetPos = getExpectedPos();
+
+      // Skip redundant seek/play if already playing smoothly within 60ms of target
+      if (!activeAudio.paused && activeAudio.readyState >= 2) {
+        const currentDriftMs = Math.abs((activeAudio.currentTime - targetPos) * 1000);
+        if (currentDriftMs <= 60) {
+          setAudioReady(true);
+          setAutoplayBlocked(false);
+          return;
+        }
+      }
 
       if (activeAudio.readyState >= 1) {
         activeAudio.currentTime = targetPos;
@@ -336,6 +349,14 @@ export function RoomWorkspace({ roomId, onLeaveRoom }: RoomWorkspaceProps) {
 
       try {
         await activeAudio.play();
+        // Re-snap right after play() resolves to eliminate startup/buffering lag
+        const postPlayTarget = getExpectedPos();
+        if (
+          activeAudio.readyState >= 1 &&
+          Math.abs(activeAudio.currentTime - postPlayTarget) > 0.04
+        ) {
+          activeAudio.currentTime = postPlayTarget;
+        }
         setAudioReady(true);
         setAutoplayBlocked(false);
       } catch {
@@ -414,15 +435,19 @@ export function RoomWorkspace({ roomId, onLeaveRoom }: RoomWorkspaceProps) {
       if (isHtmlAudioTrack && audio && !audio.paused && audio.readyState >= 2) {
         const driftMs = (audio.currentTime - expectedPos) * 1000;
         setLocalDriftMs(Math.round(driftMs * 10) / 10);
-        const maxSeekable =
-          Number.isFinite(audio.duration) && audio.duration > 0.2
-            ? Math.min(audio.duration - 0.05, expectedPos)
-            : expectedPos;
-        if (Math.abs(driftMs) > 22 && maxSeekable >= 0 && expectedPos < syncTrackDuration - 0.2) {
-          audio.currentTime = maxSeekable;
+        const absDrift = Math.abs(driftMs);
+        if (absDrift > 350) {
+          audio.playbackRate = 1;
+          audio.currentTime = Math.max(0, expectedPos);
+        } else if (absDrift > 28) {
+          // Smoothly converge using playbackRate without triggering a media seek/stutter
+          const correction = Math.max(0.94, Math.min(1.06, 1 - driftMs / 1200));
+          audio.playbackRate = correction;
+        } else if (audio.playbackRate !== 1) {
+          audio.playbackRate = 1;
         }
       }
-    }, 250);
+    }, 150);
 
     return () => clearInterval(interval);
   }, [
@@ -727,6 +752,22 @@ export function RoomWorkspace({ roomId, onLeaveRoom }: RoomWorkspaceProps) {
         onLoadedData={() => {
           setMediaLoadError(null);
           void syncAudioToRoom();
+        }}
+        onPlaying={() => {
+          const audio = audioRef.current;
+          const latestRoom = latestRoomStateRef.current;
+          if (!audio || !latestRoom?.isPlaying || !isHtmlAudioTrack || audio.readyState < 2) {
+            return;
+          }
+          const serverNow = Date.now() + latestClockOffsetRef.current;
+          const elapsed = Math.max(0, (serverNow - latestRoom.anchorServerTime) / 1000);
+          const expectedPos = Math.min(
+            Math.max(0, (currentTrack?.durationSec ?? 40) - 0.05),
+            latestRoom.anchorPositionSec + elapsed,
+          );
+          if (Math.abs(audio.currentTime - expectedPos) > 0.045) {
+            audio.currentTime = Math.max(0, expectedPos);
+          }
         }}
         onError={() => {
           if (audioSrc && isHtmlAudioTrack) {
