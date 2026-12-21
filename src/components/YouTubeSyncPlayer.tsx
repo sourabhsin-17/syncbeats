@@ -5,6 +5,7 @@ interface YouTubePlayerInstance {
   pauseVideo: () => void;
   seekTo: (seconds: number, allowSeekAhead: boolean) => void;
   getCurrentTime: () => number;
+  getPlayerState?: () => number;
   getDuration?: () => number;
   setVolume: (vol: number) => void;
   destroy: () => void;
@@ -264,6 +265,10 @@ export function YouTubeSyncPlayer({
       if (dur >= 5 && !reportedDurationRef.current) {
         reportedDurationRef.current = true;
         onDurationRef.current?.(Math.round(dur));
+      }
+      // Only measure/correct drift when player is actively PLAYING (1), not buffering (3) or unstarted (-1)
+      if (player.getPlayerState && player.getPlayerState() !== 1) {
+        return;
       }
       const serverNow = Date.now() + clockOffsetMs;
       const expected = anchorPositionSec + Math.max(0, (serverNow - anchorServerTime) / 1000);

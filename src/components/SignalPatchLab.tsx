@@ -176,11 +176,11 @@ export function SignalPatchLab({ onJumpToDemo, onStartRoom }: SignalPatchLabProp
                     type="button"
                     onClick={() => triggerPulse(node.id)}
                     style={{
-                      left: `${node.x}%`,
+                      left: `${Math.min(82, node.x)}%`,
                       top: `${node.y}%`,
                       borderColor: isSelected ? node.accent : 'rgba(244, 241, 234, 0.18)',
                     }}
-                    className="absolute -translate-x-1/4 -translate-y-1/4 w-[184px] text-left p-3 rounded-xl bg-[#0B0A16]/95 border transition-all duration-150 hover:scale-[1.03] cursor-pointer shadow-lg"
+                    className="absolute -translate-x-1/2 -translate-y-1/4 w-[152px] lg:w-[176px] text-left p-2.5 lg:p-3 rounded-xl bg-[#0B0A16]/95 border transition-all duration-150 hover:scale-[1.03] cursor-pointer shadow-lg"
                   >
                     <div className="flex items-center justify-between gap-2 font-mono text-[10px]">
                       <span style={{ color: node.accent }}>{node.code}</span>

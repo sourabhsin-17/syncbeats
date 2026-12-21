@@ -268,6 +268,12 @@ export function RoomWorkspace({ roomId, onLeaveRoom }: RoomWorkspaceProps) {
   const latestLocalDriftRef = useRef(localDriftMs);
   const latestAudioReadyRef = useRef(audioReady);
   const latestRoomStateRef = useRef(roomState);
+  const playHistoryRef = useRef<string[]>([]);
+  const lastTrackedIdRef = useRef<string>('');
+
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [roomId]);
 
   useEffect(() => {
     latestClockOffsetRef.current = clockOffsetMs;
@@ -293,6 +299,18 @@ export function RoomWorkspace({ roomId, onLeaveRoom }: RoomWorkspaceProps) {
   const syncTrackDuration = currentTrack?.durationSec ?? 0;
   const syncHostDeviceId = roomState?.hostDeviceId ?? '';
   const syncQueueLength = roomState?.queue.length ?? 0;
+
+  useEffect(() => {
+    if (!syncTrackId) return;
+    if (lastTrackedIdRef.current && lastTrackedIdRef.current !== syncTrackId) {
+      const hist = playHistoryRef.current;
+      if (hist[hist.length - 1] !== lastTrackedIdRef.current) {
+        hist.push(lastTrackedIdRef.current);
+        if (hist.length > 25) hist.shift();
+      }
+    }
+    lastTrackedIdRef.current = syncTrackId;
+  }, [syncTrackId]);
 
   // Core synchronization executor for HTMLAudioElement (only re-runs on playback anchor / track changes)
   const syncAudioToRoom = useCallback(async () => {
@@ -527,6 +545,16 @@ export function RoomWorkspace({ roomId, onLeaveRoom }: RoomWorkspaceProps) {
       seek(0);
       return;
     }
+    while (playHistoryRef.current.length > 0) {
+      const prevId = playHistoryRef.current.pop();
+      if (prevId && prevId !== currentTrack?.id) {
+        const histIdx = roomState.queue.findIndex((t) => t.id === prevId);
+        if (histIdx !== -1) {
+          selectTrack(histIdx, roomState.isPlaying);
+          return;
+        }
+      }
+    }
     const prevIdx =
       (roomState.currentTrackIndex - 1 + roomState.queue.length) % roomState.queue.length;
     selectTrack(prevIdx, roomState.isPlaying);
@@ -556,7 +584,11 @@ export function RoomWorkspace({ roomId, onLeaveRoom }: RoomWorkspaceProps) {
 
   const handleAddUrlSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!trackUrlInput.trim()) return;
+    if (!trackUrlInput.trim()) {
+      setUploadError('Please paste a valid YouTube, MP3/WAV, or stream URL.');
+      return;
+    }
+    setUploadError(null);
     void addUrlTrack(trackUrlInput.trim(), trackTitleInput.trim(), trackArtistInput.trim());
     setTrackUrlInput('');
     setTrackTitleInput('');
@@ -1193,7 +1225,7 @@ export function RoomWorkspace({ roomId, onLeaveRoom }: RoomWorkspaceProps) {
                       type="range"
                       min={0}
                       max={1}
-                      step={0.02}
+                      step={0.01}
                       value={muted ? 0 : volume}
                       onChange={(e) => {
                         setMuted(false);
@@ -1268,7 +1300,10 @@ export function RoomWorkspace({ roomId, onLeaveRoom }: RoomWorkspaceProps) {
                       <input
                         type="url"
                         value={trackUrlInput}
-                        onChange={(e) => setTrackUrlInput(e.target.value)}
+                        onChange={(e) => {
+                          setTrackUrlInput(e.target.value);
+                          if (uploadError) setUploadError(null);
+                        }}
                         placeholder="Paste YouTube, Direct MP3/WAV URL, Spotify, or Apple Music link"
                         required
                         className="w-full px-3.5 py-2.5 text-sm bg-zinc-900 border border-white/12 rounded-lg text-white placeholder:text-zinc-500 focus:border-[#FF4D1C] focus:outline-none"
@@ -1352,17 +1387,25 @@ export function RoomWorkspace({ roomId, onLeaveRoom }: RoomWorkspaceProps) {
                           { key: 'lofi', label: 'Late Night Lo-Fi · 82 BPM Chill' },
                           { key: 'golden', label: 'Golden Era Tape · 96 BPM Soul' },
                         ] as const
-                      ).map((item) => (
-                        <button
-                          key={item.key}
-                          type="button"
-                          onClick={() => addBuiltinTrack(item.key)}
-                          className="flex items-center justify-between px-3.5 py-2.5 text-xs font-medium text-zinc-200 bg-zinc-900 hover:bg-zinc-800 border border-white/10 rounded-lg cursor-pointer"
-                        >
-                          <span>{item.label}</span>
-                          <Plus className="w-3.5 h-3.5 text-[#FF4D1C]" />
-                        </button>
-                      ))}
+                      ).map((item) => {
+                        const alreadyInQueue = queue.some((t) => t.builtinKey === item.key);
+                        return (
+                          <button
+                            key={item.key}
+                            type="button"
+                            disabled={alreadyInQueue}
+                            onClick={() => addBuiltinTrack(item.key)}
+                            className="flex items-center justify-between px-3.5 py-2.5 text-xs font-medium text-zinc-200 bg-zinc-900 hover:bg-zinc-800 disabled:opacity-50 disabled:cursor-not-allowed border border-white/10 rounded-lg cursor-pointer"
+                          >
+                            <span>{item.label}</span>
+                            {alreadyInQueue ? (
+                              <span className="text-[11px] font-mono text-[#67E8F9]">In Queue</span>
+                            ) : (
+                              <Plus className="w-3.5 h-3.5 text-[#FF4D1C]" />
+                            )}
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
 

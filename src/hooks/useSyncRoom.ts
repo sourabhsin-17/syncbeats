@@ -315,6 +315,9 @@ export function useSyncRoom(rawRoomId: string) {
             const mapped = mapRtdbRoomToState(roomId, raw);
             if (!mapped) return;
 
+            hasConnectedOnceRef.current = true;
+            setConnected(true);
+            setConnectionStatus('connected');
             setRoomState(mapped);
             roomStateRef.current = mapped;
             setPasswordRequired(false);
@@ -806,6 +809,7 @@ export function useSyncRoom(rawRoomId: string) {
       const uid = deviceIdRef.current;
       if (!clean) return;
       sessionStorage.setItem('syncbeats_device_name', clean);
+      localDeviceNameRef.current = clean;
       setLocalDeviceName(clean);
       if (!uid || !isFirebaseConfigured) return;
 

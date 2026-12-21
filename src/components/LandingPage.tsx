@@ -1338,7 +1338,7 @@ export function LandingPage({
                               {room.roomId}
                             </span>
                             <span>
-                              {room.hasPassword ? 'Locked' : 'Open'} ·{' '}
+                              {room.hasPassword ? 'Locked' : 'Public'} ·{' '}
                               {room.controlMode === 'host_only' ? 'Host Aux' : 'Open Aux'}
                             </span>
                           </div>
@@ -1444,20 +1444,20 @@ export function LandingPage({
               <span aria-hidden="true">·</span>
               <span>Clan Edition · Multi-device sound system</span>
             </div>
-            <div className="flex items-center gap-6">
-              <a href="#beats" className="hover:text-[#67E8F9] transition-colors">
+            <div className="flex flex-wrap items-center justify-center gap-x-6 gap-y-2">
+              <a href="#beats" className="hover:text-[#67E8F9] transition-colors whitespace-nowrap">
                 Beat Crate
               </a>
-              <a href="#patch" className="hover:text-[#67E8F9] transition-colors">
+              <a href="#patch" className="hover:text-[#67E8F9] transition-colors whitespace-nowrap">
                 Signal Patch
               </a>
-              <a href="#demo" className="hover:text-[#67E8F9] transition-colors">
+              <a href="#demo" className="hover:text-[#67E8F9] transition-colors whitespace-nowrap">
                 Soundcheck
               </a>
-              <a href="#rooms" className="hover:text-[#67E8F9] transition-colors">
+              <a href="#rooms" className="hover:text-[#67E8F9] transition-colors whitespace-nowrap">
                 Live Rooms
               </a>
-              <span>© 2026 SyncBeats</span>
+              <span className="whitespace-nowrap">© 2026 SyncBeats</span>
             </div>
           </div>
         </div>
